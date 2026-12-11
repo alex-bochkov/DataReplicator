@@ -1,0 +1,391 @@
+using Microsoft.Extensions.Options;
+using Npgsql;
+
+namespace DataReplicator.Replication;
+
+public sealed class ReplicationEngine(
+    DatabaseConnections connections, IOptions<ReplicationOptions> settings, ILogger<ReplicationEngine> logger)
+{
+    public async Task<IReadOnlyList<SourceTable>> DiscoverAsync(string endpoint, CancellationToken token)
+    {
+        var source = await Source(endpoint).InspectAsync(token);
+        CheckSource(source);
+        return source.Tables.Where(table => table.CaptureInstance != SqlServerSource.MarkerCapture).ToArray();
+    }
+
+    public async Task<string> TestTargetAsync(string endpoint, CancellationToken token)
+    {
+        await using var connection = await connections.Target(endpoint).OpenConnectionAsync(token);
+        return connection.Database;
+    }
+
+    public async Task CheckDefinitionAsync(PipelineDefinition pipeline, CancellationToken token)
+    {
+        PipelineCatalog.Validate(pipeline);
+        var source = Source(pipeline.Source);
+        await using var connection = await connections.Target(pipeline.Target).OpenConnectionAsync(token);
+        await BindAsync(pipeline, source, new PostgresTarget(connection, pipeline.Id), null, token);
+    }
+
+    internal async Task<bool> RunAsync(
+        PipelineDefinition pipeline, PipelineRun run, PipelineAction? action, CancellationToken token)
+    {
+        await using var connection = await connections.Target(pipeline.Target).OpenConnectionAsync(token);
+        var target = new PostgresTarget(connection, pipeline.Id);
+        if (!await target.TryLockAsync(token))
+        {
+            run.SetPhase(PipelinePhase.Waiting, "Another worker holds this pipeline's destination lock.");
+            if (action is not null)
+            {
+                run.SetActionError("The action could not start while another worker held the pipeline lock.");
+            }
+
+            return false;
+        }
+
+        try
+        {
+            await target.EnsureStateAsync(token);
+            var state = await target.ReadStateAsync(null, forUpdate: false, token);
+            run.SetState(state);
+            if (action is PipelineAction.Pause or PipelineAction.Resume)
+            {
+                if (action == PipelineAction.Resume && state.ReinitializeReason is not null)
+                {
+                    run.SetActionError("Initialize the pipeline with a new snapshot before resuming.");
+                    return false;
+                }
+
+                await target.SetPausedAsync(action == PipelineAction.Pause, token);
+                state = state with { Paused = action == PipelineAction.Pause };
+                run.SetState(state);
+            }
+
+            try
+            {
+                var source = Source(pipeline.Source);
+                if (action == PipelineAction.Initialize)
+                {
+                    await InitializeAsync(pipeline, source, target, state, run, token);
+                    return true;
+                }
+
+                if (state.ReinitializeReason is not null || state.Checkpoint is null)
+                {
+                    if (action == PipelineAction.Validate)
+                    {
+                        run.SetActionError("Validation requires an initialized, running pipeline.");
+                    }
+
+                    return false;
+                }
+
+                var bound = await BindRunningAsync(pipeline, source, target, state.Signature, token);
+                if (state.Paused)
+                {
+                    if (action == PipelineAction.Validate)
+                    {
+                        run.SetActionError("Validation requires an initialized, running pipeline.");
+                    }
+
+                    var health = await source.ReadWindowAsync(bound, state.Checkpoint, state.Checkpoint.Lsn, token);
+                    run.SetWindow(bound, health, showPending: false);
+                    return false;
+                }
+
+                if (action == PipelineAction.Validate)
+                {
+                    await ValidateAsync(bound, source, target, state.Checkpoint, run, token);
+                    return true;
+                }
+
+                var window = await source.ReadWindowAsync(bound, state.Checkpoint, null, token);
+                run.SetWindow(bound, window);
+                var reached = await ApplyLiveAsync(bound, target, window, state.Checkpoint, run,
+                    stopForAction: true, token);
+                return reached.Lsn < window.Head.Lsn;
+            }
+            catch (Exception exception) when (!token.IsCancellationRequested)
+            {
+                var reinitialize = exception is ReinitializationRequiredException && action != PipelineAction.Initialize;
+                run.SetFailure(exception, reinitialize, action is not null);
+                logger.LogWarning("Pipeline {PipelineId} reported {ErrorType}. {Description}",
+                    pipeline.Id, exception.GetType().Name, ReplicationErrors.Describe(exception));
+                try
+                {
+                    await target.SaveFailureAsync(exception, reinitialize, token);
+                }
+                catch (Exception persistError) when (!token.IsCancellationRequested)
+                {
+                    logger.LogWarning("Pipeline {PipelineId} could not persist its failure ({ErrorType}).",
+                        pipeline.Id, persistError.GetType().Name);
+                }
+
+                return false;
+            }
+        }
+        finally
+        {
+            await target.UnlockAsync();
+        }
+    }
+
+    private async Task InitializeAsync(PipelineDefinition definition, SqlServerSource source, PostgresTarget target,
+        PipelineState previous, PipelineRun run, CancellationToken token)
+    {
+        run.StartLoad();
+        var bound = await BindAsync(definition, source, target, null, token);
+        await using var transaction = await target.BeginWriteAsync(token);
+        foreach (var table in bound.Tables)
+        {
+            await target.CreateStageAsync(table, transaction, token);
+        }
+
+        var counts = new long[bound.Tables.Length];
+        Position checkpoint;
+        await using (var fence = await source.StartFenceAsync(bound, token))
+        {
+            checkpoint = await source.WaitForMarkerAsync(fence.Marker, token);
+            foreach (var table in bound.Tables)
+            {
+                await using var select = source.SnapshotQuery(fence, table);
+                counts[table.Index] = await target.CopyAsync(select, table, rows => run.SetCopied(table, rows), token);
+            }
+        }
+
+        foreach (var table in bound.Tables)
+        {
+            await target.KeyStageAsync(table, transaction, token);
+        }
+
+        run.SetPhase(PipelinePhase.CatchingUp, "Applying CDC to staging through a fixed capture head.");
+        var head = await source.HeadAsync(token);
+        do
+        {
+            var window = await source.ReadWindowAsync(bound, checkpoint, head.Lsn, token);
+            run.SetWindow(bound, window);
+            foreach (var changes in window.Transactions)
+            {
+                await target.ApplyAsync(bound, changes, transaction, staging: true, token);
+                foreach (var change in changes.Changes)
+                {
+                    counts[change.TableIndex] += change.Operation switch
+                    {
+                        ChangeOperation.Insert => 1,
+                        ChangeOperation.Delete => -1,
+                        _ => 0
+                    };
+                }
+            }
+
+            checkpoint = window.Through;
+        } while (checkpoint.Lsn < head.Lsn);
+
+        foreach (var table in bound.Tables)
+        {
+            if (await target.CountAsync(table.StageSql, transaction, token) != counts[table.Index])
+            {
+                throw new ReplicationException($"Staging row counts did not reconcile for {table.Mapping.TargetName}.");
+            }
+        }
+
+        run.SetPhase(PipelinePhase.Publishing, "Publishing the staged tables and the checkpoint together.");
+        await target.LockForPublishAsync(bound, transaction, token);
+        var current = await BindAsync(definition, source, target, transaction, token);
+        if (current.Signature != bound.Signature)
+        {
+            throw new ReplicationException("The source or destination schema changed during the initial load. Start a new snapshot.");
+        }
+
+        await target.PublishAsync(bound, previous, checkpoint, counts, transaction, token);
+        await transaction.CommitAsync(token);
+        run.SetState(await target.ReadStateAsync(null, forUpdate: false, token));
+    }
+
+    private async Task ValidateAsync(BoundPipeline bound, SqlServerSource source, PostgresTarget target,
+        Position checkpoint, PipelineRun run, CancellationToken token)
+    {
+        run.SetPhase(PipelinePhase.Validating, "Aligning both databases at a validation marker.");
+        await using var fence = await source.StartFenceAsync(bound, token);
+        var marker = await source.WaitForMarkerAsync(fence.Marker, token);
+        do
+        {
+            var window = await source.ReadWindowAsync(bound, checkpoint, marker.Lsn, token);
+            run.SetWindow(bound, window);
+            checkpoint = await ApplyLiveAsync(bound, target, window, checkpoint, run, stopForAction: false, token);
+        } while (checkpoint.Lsn < marker.Lsn);
+
+        await using var transaction = await target.BeginValidationAsync(token);
+        var validations = new List<TableValidation>();
+        foreach (var table in bound.Tables)
+        {
+            run.SetPhase(PipelinePhase.Validating, $"Comparing mapped rows for {table.Mapping.TargetName}.");
+            await target.CreateStageAsync(table, transaction, token);
+            await using var select = source.SnapshotQuery(fence, table);
+            await target.CopyAsync(select, table, _ => { }, token);
+            validations.Add(await target.ValidateAsync(table, transaction, token));
+        }
+
+        await target.SaveValidationAsync(transaction, validations, token);
+        await transaction.CommitAsync(token);
+        run.SetState(await target.ReadStateAsync(null, forUpdate: false, token));
+    }
+
+    private static async Task<Position> ApplyLiveAsync(
+        BoundPipeline bound, PostgresTarget target, CdcWindow window, Position checkpoint,
+        PipelineRun run, bool stopForAction, CancellationToken token)
+    {
+        foreach (var changes in window.Transactions)
+        {
+            if (stopForAction && run.HasPending)
+            {
+                return checkpoint;
+            }
+
+            await target.AdvanceAsync(checkpoint, changes.Position, bound.Signature, bound, changes, token);
+            checkpoint = changes.Position;
+            run.SetApplied(checkpoint, changes.Changes);
+        }
+
+        if (window.Through.Lsn > checkpoint.Lsn && (!stopForAction || !run.HasPending))
+        {
+            await target.AdvanceAsync(checkpoint, window.Through, bound.Signature, bound, null, token);
+            checkpoint = window.Through;
+            run.SetApplied(checkpoint, []);
+        }
+
+        return checkpoint;
+    }
+
+    private async Task<BoundPipeline> BindRunningAsync(
+        PipelineDefinition pipeline, SqlServerSource source, PostgresTarget target, string? signature, CancellationToken token)
+    {
+        try
+        {
+            var bound = await BindAsync(pipeline, source, target, null, token);
+            if (bound.Signature != signature)
+            {
+                throw new ReinitializationRequiredException("The source, capture instance, mappings, or destination schema changed.");
+            }
+
+            return bound;
+        }
+        catch (ReplicationException exception) when (exception is not ReinitializationRequiredException)
+        {
+            throw new ReinitializationRequiredException(exception.Message);
+        }
+    }
+
+    internal static async Task<BoundPipeline> BindAsync(PipelineDefinition pipeline, SqlServerSource source,
+        PostgresTarget target, NpgsqlTransaction? transaction, CancellationToken token)
+    {
+        var sourceSchema = await source.InspectAsync(token);
+        CheckSource(sourceSchema);
+        var tables = new BoundTable[pipeline.Tables.Length];
+        for (var index = 0; index < pipeline.Tables.Length; index++)
+        {
+            var mapping = pipeline.Tables[index];
+            var captured = sourceSchema.Tables.SingleOrDefault(table => table.CaptureInstance == mapping.CaptureInstance)
+                ?? throw new ReplicationException($"Capture instance {mapping.CaptureInstance} is unavailable.");
+            if (!captured.CommandIdAvailable || captured.KeyColumns == 0)
+            {
+                throw new ReplicationException($"{captured.DisplayName} needs CDC command IDs and a captured primary key.");
+            }
+
+            var destination = await target.InspectAsync(mapping, transaction, token);
+            if (destination.Kind != "r" || destination.HasTriggers || destination.HasRules || destination.RowSecurity)
+            {
+                throw new ReplicationException($"{mapping.TargetName} must be an ordinary PostgreSQL table without active user triggers, rewrite rules, or row security.");
+            }
+
+            var columns = mapping.Columns.Select(column =>
+            {
+                var from = captured.Columns.SingleOrDefault(candidate => candidate.Name == column.Source)
+                    ?? throw new ReplicationException($"CDC does not expose column {column.Source} on {captured.DisplayName}.");
+                var to = destination.Columns.SingleOrDefault(candidate => candidate.Name == column.Target)
+                    ?? throw new ReplicationException($"Column {column.Target} is missing on {mapping.TargetName}.");
+                return new BoundColumn(from, to, ColumnTypes.Bind(from, to));
+            }).ToArray();
+
+            var keyIndexes = columns.Select((column, ordinal) => (column, ordinal))
+                .Where(pair => pair.column.Source.KeyOrder > 0)
+                .OrderBy(pair => pair.column.Source.KeyOrder).Select(pair => pair.ordinal).ToArray();
+            if (keyIndexes.Length != captured.KeyColumns || !destination.Key.ToHashSet(StringComparer.Ordinal)
+                .SetEquals(keyIndexes.Select(ordinal => columns[ordinal].Target.Name)))
+            {
+                throw new ReplicationException($"Map the complete source primary key to the primary key on {mapping.TargetName}.");
+            }
+
+            var mappedColumns = columns.Select(column => column.Target.Name).ToHashSet(StringComparer.Ordinal);
+            if (destination.Columns.Any(column => column.NotNull && !column.HasDefault && !mappedColumns.Contains(column.Name)))
+            {
+                throw new ReplicationException($"An unmapped required column on {mapping.TargetName} needs a default value.");
+            }
+
+            tables[index] = new BoundTable(index, captured, mapping, destination, columns, keyIndexes);
+        }
+
+        if (tables.Select(table => table.Source.SourceId).Distinct().Count() != tables.Length)
+        {
+            throw new ReplicationException("Select one capture instance per source table in a pipeline.");
+        }
+
+        var foreignKeys = await target.ReadForeignKeysAsync(tables, transaction, token);
+        var insertOrder = InsertionOrder(tables, foreignKeys);
+        var sourceSignature = SqlServerSource.Signature(sourceSchema, pipeline);
+        var signature = BoundPipeline.Fingerprint(new
+        {
+            pipeline.Source, pipeline.Target, pipeline.Tables, sourceSignature,
+            Targets = tables.Select(table => table.Target).ToArray(), foreignKeys
+        });
+        return new BoundPipeline(pipeline, tables, insertOrder, sourceSignature, signature);
+    }
+
+    internal static BoundTable[] InsertionOrder(BoundTable[] tables, TargetForeignKey[] foreignKeys)
+    {
+        var selected = tables.Select(table => table.Target.Oid).ToHashSet();
+        if (foreignKeys.Any(key => selected.Contains(key.Parent)
+            && (!selected.Contains(key.Child) || key.DeleteAction != "a" || key.UpdateAction != "a")))
+        {
+            throw new ReplicationException("References to replicated PostgreSQL tables must stay within the pipeline and use NO ACTION.");
+        }
+
+        var prerequisites = foreignKeys.Where(key => !key.Deferrable && key.Parent != key.Child && selected.Contains(key.Parent))
+            .ToLookup(key => key.Child, key => key.Parent);
+        var ordered = new List<BoundTable>();
+        var inserted = new HashSet<uint>();
+        var remaining = tables.ToList();
+        while (remaining.Count > 0)
+        {
+            var next = remaining.FindIndex(table => prerequisites[table.Target.Oid].All(inserted.Contains));
+            if (next < 0)
+            {
+                throw new ReplicationException("Make at least one foreign key in each destination dependency cycle DEFERRABLE.");
+            }
+
+            var table = remaining[next];
+            ordered.Add(table);
+            inserted.Add(table.Target.Oid);
+            remaining.RemoveAt(next);
+        }
+
+        return ordered.ToArray();
+    }
+
+    private static void CheckSource(SourceSchema schema)
+    {
+        if (!schema.SnapshotEnabled)
+        {
+            throw new ReplicationException("Enable ALLOW_SNAPSHOT_ISOLATION on the SQL Server database.");
+        }
+
+        if (!schema.Tables.Any(table => table.CaptureInstance == SqlServerSource.MarkerCapture
+            && table.Schema == "dbo" && table.Name == "DataReplicatorMarker"
+            && table.Columns.Any(column => column.Name == "Token" && column.Type == "uniqueidentifier")))
+        {
+            throw new ReplicationException("Install the DataReplicator marker table and its CDC capture instance on SQL Server.");
+        }
+    }
+
+    private SqlServerSource Source(string endpoint) => new(connections, endpoint, settings.Value);
+}

@@ -1,0 +1,538 @@
+using System.Buffers.Binary;
+using System.Data;
+using Microsoft.Data.SqlClient;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace DataReplicator.Replication;
+
+internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineId)
+{
+    public const string MetadataSchema = "data_replicator";
+    private const int WriteBatchSize = 256;
+    private const long CatalogLock = 4452968787691197274;
+
+    public async Task<bool> TryLockAsync(CancellationToken token)
+    {
+        await using var command = Command("SELECT pg_catalog.pg_try_advisory_lock(@key)");
+        command.Parameters.AddWithValue("key", BinaryPrimitives.ReadInt64BigEndian(pipelineId.ToByteArray()));
+        return await command.ExecuteScalarAsync(token) is true;
+    }
+
+    public async Task UnlockAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try
+        {
+            await using var command = Command("SELECT pg_catalog.pg_advisory_unlock(@key)");
+            command.Parameters.AddWithValue("key", BinaryPrimitives.ReadInt64BigEndian(pipelineId.ToByteArray()));
+            await command.ExecuteScalarAsync(deadline.Token);
+        }
+        catch (Exception exception) when (exception is NpgsqlException or InvalidOperationException or OperationCanceledException)
+        {
+            // Closing a broken connection or resetting the pooled session also releases its lock.
+        }
+    }
+
+    public async Task EnsureStateAsync(CancellationToken token)
+    {
+        await using var probe = Command("""
+            SELECT to_regclass('data_replicator.pipeline_state') IS NOT NULL
+               AND to_regclass('data_replicator.table_ownership') IS NOT NULL
+            """);
+        if (await probe.ExecuteScalarAsync(token) is not true)
+        {
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await using var create = Command("""
+                SELECT pg_catalog.pg_advisory_xact_lock(@key);
+                CREATE SCHEMA IF NOT EXISTS data_replicator;
+                CREATE TABLE IF NOT EXISTS data_replicator.pipeline_state (
+                    pipeline_id uuid PRIMARY KEY,
+                    applied_lsn bytea CHECK (octet_length(applied_lsn) = 10),
+                    source_commit_time timestamp,
+                    binding_signature text,
+                    paused boolean NOT NULL DEFAULT false,
+                    reinitialize_reason text,
+                    applied_at timestamptz,
+                    last_error text,
+                    failed_lsn bytea CHECK (octet_length(failed_lsn) = 10),
+                    validated_at timestamptz,
+                    validation jsonb NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE IF NOT EXISTS data_replicator.table_ownership (
+                    target_schema text NOT NULL,
+                    target_table text NOT NULL,
+                    pipeline_id uuid NOT NULL REFERENCES data_replicator.pipeline_state (pipeline_id),
+                    PRIMARY KEY (target_schema, target_table)
+                );
+                """, transaction);
+            create.Parameters.AddWithValue("key", CatalogLock);
+            await create.ExecuteNonQueryAsync(token);
+            await transaction.CommitAsync(token);
+        }
+
+        await using var row = StateCommand("""
+            INSERT INTO data_replicator.pipeline_state (pipeline_id)
+            VALUES (@id) ON CONFLICT (pipeline_id) DO NOTHING
+            """);
+        await row.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task<PipelineState> ReadStateAsync(NpgsqlTransaction? transaction, bool forUpdate, CancellationToken token)
+    {
+        await using var command = StateCommand("""
+            SELECT applied_lsn, source_commit_time, binding_signature, paused, reinitialize_reason,
+                   applied_at, last_error, failed_lsn, validated_at, validation::text
+            FROM data_replicator.pipeline_state WHERE pipeline_id = @id
+            """ + (forUpdate ? " FOR UPDATE" : ""), transaction);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token))
+        {
+            throw new ReplicationException("The destination no longer contains the pipeline state row.");
+        }
+
+        var checkpoint = reader.IsDBNull(0) ? null : new Position(new Lsn(reader.GetFieldValue<byte[]>(0)),
+            reader.IsDBNull(1) ? null : reader.GetDateTime(1));
+        return new PipelineState(checkpoint, reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetBoolean(3),
+            reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+            reader.IsDBNull(6) ? null : reader.GetString(6), reader.IsDBNull(7) ? null : new Lsn(reader.GetFieldValue<byte[]>(7)),
+            reader.IsDBNull(8) ? null : reader.GetDateTime(8),
+            System.Text.Json.JsonSerializer.Deserialize<TableValidation[]>(reader.GetString(9)) ?? []);
+    }
+
+    public async Task SetPausedAsync(bool paused, CancellationToken token)
+    {
+        await using var command = StateCommand("UPDATE data_replicator.pipeline_state SET paused = @paused WHERE pipeline_id = @id");
+        command.Parameters.AddWithValue("paused", paused);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task SaveFailureAsync(Exception error, bool reinitialize, CancellationToken token)
+    {
+        await using var command = StateCommand("""
+            UPDATE data_replicator.pipeline_state
+            SET last_error = @error, failed_lsn = @lsn,
+                reinitialize_reason = CASE WHEN @reinitialize THEN @error ELSE reinitialize_reason END
+            WHERE pipeline_id = @id
+            """);
+        command.Parameters.AddWithValue("error", ReplicationErrors.Describe(error));
+        command.Parameters.AddWithValue("lsn", NpgsqlDbType.Bytea,
+            error is TransactionApplyException apply ? apply.Lsn.ToArray() : DBNull.Value);
+        command.Parameters.AddWithValue("reinitialize", reinitialize);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task SaveValidationAsync(
+        NpgsqlTransaction transaction, IReadOnlyList<TableValidation> validation, CancellationToken token)
+    {
+        await using var command = StateCommand("""
+            UPDATE data_replicator.pipeline_state SET validated_at = clock_timestamp(), validation = @results
+            WHERE pipeline_id = @id
+            """, transaction);
+        command.Parameters.AddWithValue("results", NpgsqlDbType.Jsonb, System.Text.Json.JsonSerializer.Serialize(validation));
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task<TargetTable> InspectAsync(TableMapping mapping, NpgsqlTransaction? transaction, CancellationToken token)
+    {
+        await using var command = Command("""
+            SELECT relation.oid, CASE
+                    WHEN relation.relpersistence = 'p' AND NOT relation.relispartition
+                         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits
+                             WHERE inhrelid = relation.oid OR inhparent = relation.oid)
+                    THEN relation.relkind::text ELSE 'unsupported' END,
+                EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_trigger AS trigger_def
+                    WHERE trigger_def.tgrelid = relation.oid AND NOT trigger_def.tgisinternal AND trigger_def.tgenabled <> 'D'
+                ),
+                relation.relhasrules, relation.relrowsecurity,
+                ARRAY(
+                    SELECT key_col.attname::text
+                    FROM pg_catalog.pg_index AS index_def
+                    CROSS JOIN LATERAL unnest(index_def.indkey) WITH ORDINALITY AS key_def(attnum, ord)
+                    JOIN pg_catalog.pg_attribute AS key_col ON key_col.attrelid = relation.oid
+                        AND key_col.attnum = key_def.attnum
+                    WHERE index_def.indrelid = relation.oid AND index_def.indisprimary
+                        AND key_def.ord <= index_def.indnkeyatts
+                    ORDER BY key_def.ord
+                ),
+                attr.attname::text,
+                CASE WHEN type_def.typnamespace = 'pg_catalog'::regnamespace
+                    AND COALESCE(coll.collisdeterministic, true) THEN type_def.typname::text ELSE 'unsupported' END,
+                attr.atttypmod, attr.attnotnull, attr.attgenerated <> '',
+                (attr.atthasdef OR attr.attidentity <> ''), attr.attidentity::text, coll.oid::text
+            FROM pg_catalog.pg_class AS relation
+            JOIN pg_catalog.pg_namespace AS schema_def ON schema_def.oid = relation.relnamespace
+            JOIN pg_catalog.pg_attribute AS attr ON attr.attrelid = relation.oid
+            JOIN pg_catalog.pg_type AS type_def ON type_def.oid = attr.atttypid
+            LEFT JOIN pg_catalog.pg_collation AS coll ON coll.oid = attr.attcollation
+            WHERE schema_def.nspname = @schema AND relation.relname = @table
+                AND attr.attnum > 0 AND NOT attr.attisdropped
+            ORDER BY attr.attnum
+            """, transaction);
+        command.Parameters.AddWithValue("schema", mapping.TargetSchema);
+        command.Parameters.AddWithValue("table", mapping.TargetTable);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token))
+        {
+            throw new ReplicationException($"Create the PostgreSQL destination table {mapping.TargetName} before setup.");
+        }
+
+        var shape = new TargetTable(reader.GetFieldValue<uint>(0), reader.GetString(1), reader.GetBoolean(2),
+            reader.GetBoolean(3), reader.GetBoolean(4), reader.GetFieldValue<string[]>(5), []);
+        var columns = new List<TargetColumn>();
+        do
+        {
+            columns.Add(new TargetColumn(reader.GetString(6), reader.GetString(7), reader.GetInt32(8),
+                reader.GetBoolean(9), reader.GetBoolean(10), reader.GetBoolean(11), reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetString(13)));
+        } while (await reader.ReadAsync(token));
+
+        return shape with { Columns = columns.ToArray() };
+    }
+
+    public async Task<TargetForeignKey[]> ReadForeignKeysAsync(
+        BoundTable[] tables, NpgsqlTransaction? transaction, CancellationToken token)
+    {
+        await using var command = Command("""
+            SELECT conrelid, confrelid, condeferrable, confdeltype::text, confupdtype::text,
+                   pg_catalog.pg_get_constraintdef(oid)
+            FROM pg_catalog.pg_constraint
+            WHERE contype = 'f' AND (conrelid = ANY(@oids) OR confrelid = ANY(@oids))
+            ORDER BY conrelid, confrelid, conname
+            """, transaction);
+        command.Parameters.AddWithValue("oids", NpgsqlDbType.Array | NpgsqlDbType.Oid,
+            tables.Select(table => table.Target.Oid).ToArray());
+        await using var reader = await command.ExecuteReaderAsync(token);
+        var constraints = new List<TargetForeignKey>();
+        while (await reader.ReadAsync(token))
+        {
+            constraints.Add(new TargetForeignKey(reader.GetFieldValue<uint>(0), reader.GetFieldValue<uint>(1),
+                reader.GetBoolean(2), reader.GetString(3), reader.GetString(4), reader.GetString(5)));
+        }
+
+        return constraints.ToArray();
+    }
+
+    public async Task<NpgsqlTransaction> BeginWriteAsync(CancellationToken token)
+    {
+        var transaction = await connection.BeginTransactionAsync(token);
+        try
+        {
+            await using var command = Command("""
+                SET LOCAL synchronous_commit = on;
+                SET LOCAL lock_timeout = '5s';
+                SET CONSTRAINTS ALL DEFERRED;
+                """, transaction);
+            await command.ExecuteNonQueryAsync(token);
+            return transaction;
+        }
+        catch
+        {
+            await transaction.DisposeAsync();
+            throw;
+        }
+    }
+
+    public async Task CreateStageAsync(BoundTable table, NpgsqlTransaction transaction, CancellationToken token)
+    {
+        await using var command = Command($"""
+            CREATE TEMP TABLE {Identifiers.Pg(table.StageName)} ON COMMIT DROP AS
+                SELECT {table.TargetColumns} FROM {table.LiveSql} WITH NO DATA
+            """, transaction);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task<long> CopyAsync(
+        SqlCommand select, BoundTable table, Action<long> report, CancellationToken token)
+    {
+        await using var reader = await select.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
+        await using var importer = await connection.BeginBinaryImportAsync(
+            $"COPY {table.StageSql} ({table.TargetColumns}) FROM STDIN (FORMAT BINARY)", token);
+        long count = 0;
+        while (await reader.ReadAsync(token))
+        {
+            await importer.StartRowAsync(token);
+            for (var index = 0; index < table.Columns.Length; index++)
+            {
+                var column = table.Columns[index];
+                var value = ColumnTypes.Normalize(column, reader.GetValue(index));
+                if (value is null)
+                {
+                    await importer.WriteNullAsync(token);
+                }
+                else
+                {
+                    await importer.WriteAsync(value, column.Type, token);
+                }
+            }
+
+            count++;
+            if (count % 1000 == 0)
+            {
+                report(count);
+            }
+        }
+
+        if (await importer.CompleteAsync(token) != (ulong)count)
+        {
+            throw new ReplicationException($"PostgreSQL copied an unexpected row count for {table.Mapping.TargetName}.");
+        }
+
+        report(count);
+        return count;
+    }
+
+    public async Task KeyStageAsync(BoundTable table, NpgsqlTransaction transaction, CancellationToken token)
+    {
+        await using var command = Command($"ALTER TABLE {table.StageSql} ADD PRIMARY KEY ({table.KeyColumns})", transaction);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task ApplyAsync(BoundPipeline pipeline, CdcTransaction changes, NpgsqlTransaction transaction,
+        bool staging, CancellationToken token)
+    {
+        try
+        {
+            foreach (var chunk in changes.Changes.Chunk(WriteBatchSize))
+            {
+                await using var batch = new NpgsqlBatch(connection, transaction);
+                foreach (var change in chunk)
+                {
+                    batch.BatchCommands.Add(WriteCommand(pipeline.Tables[change.TableIndex], change, staging));
+                }
+
+                await batch.ExecuteNonQueryAsync(token);
+                for (var index = 0; index < chunk.Length; index++)
+                {
+                    if (batch.BatchCommands[index].RecordsAffected != 1)
+                    {
+                        var table = pipeline.Tables[chunk[index].TableIndex].Mapping.TargetName;
+                        throw new ReplicationException($"The CDC mutation affected an unexpected number of rows in {table}.");
+                    }
+                }
+            }
+        }
+        catch (Exception exception) when (exception is ReplicationException or NpgsqlException or TimeoutException)
+        {
+            throw new TransactionApplyException(changes.Position.Lsn, exception);
+        }
+    }
+
+    public async Task AdvanceAsync(Position expected, Position through, string signature, BoundPipeline pipeline,
+        CdcTransaction? changes, CancellationToken token)
+    {
+        if (through.Lsn <= expected.Lsn || changes is not null && changes.Position != through)
+        {
+            throw new ReplicationException("A CDC checkpoint advance must match the next processed commit boundary.");
+        }
+
+        await using var transaction = await BeginWriteAsync(token);
+        var state = await ReadStateAsync(transaction, forUpdate: true, token);
+        RequireCheckpoint(state, expected, signature);
+
+        if (changes is not null)
+        {
+            // Take relation locks before checking the committed target identities used by these commands.
+            var affected = changes.Changes.Select(change => change.TableIndex).Distinct().Order().ToArray();
+            var names = string.Join(", ", affected.Select(index => pipeline.Tables[index].LiveSql));
+            await using (var lockTables = Command($"LOCK TABLE {names} IN ROW EXCLUSIVE MODE", transaction))
+            {
+                await lockTables.ExecuteNonQueryAsync(token);
+            }
+
+            foreach (var index in affected)
+            {
+                var table = pipeline.Tables[index];
+                var current = await InspectAsync(table.Mapping, transaction, token);
+                if (BoundPipeline.Fingerprint(current) != BoundPipeline.Fingerprint(table.Target))
+                {
+                    throw new ReinitializationRequiredException($"The destination schema for {table.Mapping.TargetName} changed.");
+                }
+            }
+
+            await ApplyAsync(pipeline, changes, transaction, staging: false, token);
+        }
+
+        await SaveCheckpointAsync(transaction, through, signature, initialized: false, token);
+        try
+        {
+            await transaction.CommitAsync(token);
+        }
+        catch (Exception exception) when (changes is not null && (exception is NpgsqlException or TimeoutException))
+        {
+            // The server may have committed even if the client did not receive its reply. The next poll reads state again.
+            throw new TransactionApplyException(through.Lsn, exception);
+        }
+    }
+
+    public async Task LockForPublishAsync(BoundPipeline pipeline, NpgsqlTransaction transaction, CancellationToken token)
+    {
+        foreach (var table in pipeline.Tables.OrderBy(table => table.LiveSql, StringComparer.Ordinal))
+        {
+            await using var own = StateCommand("""
+                INSERT INTO data_replicator.table_ownership (target_schema, target_table, pipeline_id)
+                VALUES (@schema, @table, @id) ON CONFLICT (target_schema, target_table) DO NOTHING;
+                SELECT pipeline_id FROM data_replicator.table_ownership
+                WHERE target_schema = @schema AND target_table = @table;
+                """, transaction);
+            own.Parameters.AddWithValue("schema", table.Mapping.TargetSchema);
+            own.Parameters.AddWithValue("table", table.Mapping.TargetTable);
+            await using var reader = await own.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token) || reader.GetGuid(0) != pipelineId)
+            {
+                throw new ReplicationException($"Another pipeline owns {table.Mapping.TargetName}.");
+            }
+        }
+
+        var names = string.Join(", ", pipeline.Tables.Select(table => table.LiveSql).Order(StringComparer.Ordinal));
+        await using var command = Command($"LOCK TABLE {names} IN SHARE ROW EXCLUSIVE MODE", transaction);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task PublishAsync(BoundPipeline pipeline, PipelineState expected, Position checkpoint,
+        long[] expectedCounts, NpgsqlTransaction transaction, CancellationToken token)
+    {
+        var state = await ReadStateAsync(transaction, forUpdate: true, token);
+        if (state.Checkpoint != expected.Checkpoint || state.Signature != expected.Signature)
+        {
+            throw new ReplicationException("The checkpoint changed while the snapshot was being prepared.");
+        }
+
+        foreach (var table in pipeline.InsertOrder.Reverse())
+        {
+            await using var delete = Command($"DELETE FROM {table.LiveSql}", transaction);
+            await delete.ExecuteNonQueryAsync(token);
+        }
+
+        foreach (var table in pipeline.InsertOrder)
+        {
+            await using var insert = Command($"""
+                INSERT INTO {table.LiveSql} ({table.TargetColumns})
+                OVERRIDING SYSTEM VALUE
+                SELECT {table.TargetColumns} FROM {table.StageSql}
+                """, transaction);
+            await insert.ExecuteNonQueryAsync(token);
+        }
+
+        foreach (var table in pipeline.Tables)
+        {
+            if (await CountAsync(table.LiveSql, transaction, token) != expectedCounts[table.Index])
+            {
+                throw new ReplicationException($"The published row count for {table.Mapping.TargetName} did not match staging.");
+            }
+        }
+
+        await SaveCheckpointAsync(transaction, checkpoint, pipeline.Signature, initialized: true, token);
+    }
+
+    public async Task<long> CountAsync(string relationSql, NpgsqlTransaction transaction, CancellationToken token)
+    {
+        await using var command = Command($"SELECT COUNT(*) FROM {relationSql}", transaction);
+        return (long)(await command.ExecuteScalarAsync(token))!;
+    }
+
+    public async Task<TableValidation> ValidateAsync(BoundTable table, NpgsqlTransaction transaction, CancellationToken token)
+    {
+        var source = $"SELECT {table.TargetColumns} FROM {table.StageSql}";
+        var target = $"SELECT {table.TargetColumns} FROM {table.LiveSql}";
+        await using var command = Command($"""
+            SELECT (SELECT COUNT(*) FROM {table.StageSql}), (SELECT COUNT(*) FROM {table.LiveSql}),
+                   (SELECT COUNT(*) FROM ({source} EXCEPT ALL {target}) AS missing),
+                   (SELECT COUNT(*) FROM ({target} EXCEPT ALL {source}) AS extra)
+            """, transaction);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        await reader.ReadAsync(token);
+        return new TableValidation(table.Mapping.TargetName, reader.GetInt64(0), reader.GetInt64(1),
+            reader.GetInt64(2), reader.GetInt64(3));
+    }
+
+    public async Task<NpgsqlTransaction> BeginValidationAsync(CancellationToken token) =>
+        await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+
+    internal static NpgsqlBatchCommand WriteCommand(BoundTable table, Change change, bool staging)
+    {
+        var name = staging ? table.StageSql : table.LiveSql;
+        var command = new NpgsqlBatchCommand();
+
+        if (change.Operation == ChangeOperation.Insert)
+        {
+            var placeholders = string.Join(", ", table.Columns.Select((_, index) => $"${index + 1}"));
+            command.CommandText = $"INSERT INTO {name} ({table.TargetColumns}) OVERRIDING SYSTEM VALUE VALUES ({placeholders})";
+            AddValues(command, table.Columns, change.Values);
+            return command;
+        }
+
+        var keys = change.Before ?? change.Values;
+        var update = change.Operation == ChangeOperation.AfterUpdate;
+        var offset = update ? table.Columns.Length : 0;
+        var where = string.Join(" AND ", table.KeyIndexes.Select((index, ordinal) =>
+            $"{Identifiers.Pg(table.Columns[index].Target.Name)} = ${offset + ordinal + 1}"));
+        if (update)
+        {
+            var assignments = string.Join(", ", table.Columns.Select((column, index) =>
+                $"{Identifiers.Pg(column.Target.Name)} = ${index + 1}"));
+            command.CommandText = $"UPDATE {name} SET {assignments} WHERE {where}";
+            AddValues(command, table.Columns, change.Values);
+        }
+        else
+        {
+            command.CommandText = $"DELETE FROM {name} WHERE {where}";
+        }
+
+        foreach (var index in table.KeyIndexes)
+        {
+            AddValue(command, table.Columns[index], keys[index]
+                ?? throw new ReplicationException($"CDC omitted a non-null key value for {table.Mapping.TargetName}."));
+        }
+
+        return command;
+    }
+
+    private async Task SaveCheckpointAsync(NpgsqlTransaction transaction, Position position, string signature,
+        bool initialized, CancellationToken token)
+    {
+        await using var command = StateCommand("""
+            UPDATE data_replicator.pipeline_state
+            SET applied_lsn = @lsn, source_commit_time = @source_time, binding_signature = @signature,
+                applied_at = clock_timestamp(), last_error = NULL, failed_lsn = NULL,
+                reinitialize_reason = NULL, paused = CASE WHEN @initialized THEN false ELSE paused END,
+                validated_at = CASE WHEN @initialized THEN NULL ELSE validated_at END,
+                validation = CASE WHEN @initialized THEN '[]'::jsonb ELSE validation END
+            WHERE pipeline_id = @id
+            """, transaction);
+        command.Parameters.AddWithValue("lsn", position.Lsn.ToArray());
+        command.Parameters.AddWithValue("source_time", NpgsqlDbType.Timestamp, (object?)position.SourceTime ?? DBNull.Value);
+        command.Parameters.AddWithValue("signature", signature);
+        command.Parameters.AddWithValue("initialized", initialized);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    private static void RequireCheckpoint(PipelineState actual, Position expected, string signature)
+    {
+        if (actual.Checkpoint != expected || actual.Signature != signature || actual.Paused || actual.ReinitializeReason is not null)
+        {
+            throw new ReplicationException("The destination checkpoint or pipeline state changed. Reloading the saved checkpoint.");
+        }
+    }
+
+    private static void AddValues(NpgsqlBatchCommand command, BoundColumn[] columns, object?[] values)
+    {
+        for (var index = 0; index < columns.Length; index++)
+        {
+            AddValue(command, columns[index], values[index]);
+        }
+    }
+
+    private static void AddValue(NpgsqlBatchCommand command, BoundColumn column, object? value) =>
+        command.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = column.Type, Value = value ?? DBNull.Value });
+
+    private NpgsqlCommand Command(string sql, NpgsqlTransaction? transaction = null) => new(sql, connection, transaction);
+
+    private NpgsqlCommand StateCommand(string sql, NpgsqlTransaction? transaction = null)
+    {
+        var command = Command(sql, transaction);
+        command.Parameters.AddWithValue("id", pipelineId);
+        return command;
+    }
+}

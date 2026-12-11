@@ -1,0 +1,49 @@
+@page "{id:guid}"
+@model PipelineModel
+@{
+    ViewData["Title"] = Model.Definition.Name;
+    var status = Model.Status;
+    var validateDisabled = status.IsBusy || status.Paused || status.Checkpoint is null
+        || status.Phase == PipelinePhase.ReinitializationRequired;
+    var live = new DashboardRow(Model.Definition, status);
+}
+<div class="page-heading">
+    <div>
+        <a class="back" asp-page="/Index">All pipelines</a>
+        <h1>@Model.Definition.Name</h1>
+        <p class="muted">@Model.Definition.Source to @Model.Definition.Target</p>
+    </div>
+    <form method="post" class="inline-form">
+        <button id="pause-control" type="submit" name="action" value="@(status.Paused ? "Resume" : "Pause")"
+                disabled="@(status.IsBusy || status.Paused && status.Phase == PipelinePhase.ReinitializationRequired)">
+            @(status.Paused ? "Resume" : "Pause")
+        </button>
+    </form>
+</div>
+@if (Model.RequestMessage is { } message)
+{
+    <p class="notice" role="status">@message</p>
+}
+<section id="pipeline-status" data-refresh-url="@Url.Page("/Pipeline", "Status", new { id = Model.Definition.Id })">
+    <partial name="_PipelineStatus" model="live" />
+</section>
+<div class="action-grid">
+    <form method="post" class="panel stack">
+        <h2 id="snapshot-heading">@(status.Checkpoint is null ? "Initialize" : "Reinitialize")</h2>
+        <p>Copy a source snapshot, catch up staging, and replace the rows in every mapped destination table.</p>
+        <label class="check">
+            <input name="confirmed" value="true" type="checkbox" required />
+            Allow a brief write lock on the selected source tables and replacement of the mapped destination rows.
+        </label>
+        <button id="snapshot-control" type="submit" name="action" value="Initialize" disabled="@status.IsBusy">Start snapshot</button>
+    </form>
+    <form method="post" class="panel stack">
+        <h2>Validate rows</h2>
+        <p>Align both databases at a CDC marker and compare every mapped row.</p>
+        <label class="check">
+            <input name="confirmed" value="true" type="checkbox" required />
+            Allow a brief write lock on the selected source tables.
+        </label>
+        <button id="validation-control" type="submit" name="action" value="Validate" disabled="@validateDisabled">Run validation</button>
+    </form>
+</div>

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@ViewData["Title"] | DataReplicator</title>
+    <link rel="stylesheet" href="~/site.css" asp-append-version="true" />
+    <script src="~/dashboard.js" asp-append-version="true" defer></script>
+</head>
+<body>
+    <header class="site-header">
+        <nav class="nav" aria-label="Main navigation">
+            <a class="brand" asp-page="/Index">DataReplicator</a>
+            @if (User.Identity?.IsAuthenticated == true)
+            {
+                <a asp-page="/Index">Pipelines</a>
+                <form method="post" asp-page="/Login" asp-page-handler="SignOut">
+                    <button class="link-button" type="submit">Sign out</button>
+                </form>
+            }
+        </nav>
+    </header>
+    <main>
+        @RenderBody()
+    </main>
+</body>
+</html>

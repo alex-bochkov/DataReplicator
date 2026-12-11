@@ -1,0 +1,22 @@
+@page
+@model LoginModel
+@{
+    ViewData["Title"] = "Sign in";
+}
+<section class="panel narrow">
+    <h1>Operator sign-in</h1>
+    @if (!Model.Configured)
+    {
+        <p class="notice">Set <code>Replication__OperatorPassword</code> to an operator password of 16 to 512 characters and restart the service.</p>
+    }
+    else
+    {
+        <form method="post" class="stack">
+            <div asp-validation-summary="All" class="errors" role="alert"></div>
+            <input asp-for="ReturnUrl" type="hidden" />
+            <label asp-for="Password">Operator password</label>
+            <input asp-for="Password" type="password" autocomplete="current-password" required />
+            <button type="submit" class="primary">Sign in</button>
+        </form>
+    }
+</section>

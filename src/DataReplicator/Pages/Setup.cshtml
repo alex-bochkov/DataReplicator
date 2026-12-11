@@ -1,0 +1,91 @@
+@page
+@model SetupModel
+@{
+    ViewData["Title"] = "Add pipeline";
+}
+<div class="page-heading">
+    <div>
+        <a class="back" asp-page="/Index">All pipelines</a>
+        <h1>Add replication pipeline</h1>
+    </div>
+</div>
+<div asp-validation-summary="All" class="errors" role="alert"></div>
+@if (Model.Sources.Count == 0 || Model.Targets.Count == 0)
+{
+    <p class="notice">Configure at least one connection in <code>Replication__Sources</code> and <code>Replication__Targets</code>.</p>
+}
+else
+{
+    <form method="get" class="panel connection-form">
+        <div class="stack field">
+            <label asp-for="Source">SQL Server source</label>
+            <select asp-for="Source" required>
+                <option value="">Choose a source</option>
+                @foreach (var name in Model.Sources.Order())
+                {
+                    <option value="@name">@name</option>
+                }
+            </select>
+        </div>
+        <div class="stack field">
+            <label asp-for="Target">PostgreSQL destination</label>
+            <select asp-for="Target" required>
+                <option value="">Choose a destination</option>
+                @foreach (var name in Model.Targets.Order())
+                {
+                    <option value="@name">@name</option>
+                }
+            </select>
+        </div>
+        <button type="submit">Test connections and discover tables</button>
+    </form>
+}
+@if (Model.TargetDatabase is { } database)
+{
+    <p class="notice">Connected to @Model.Source and @database.</p>
+    @if (Model.Tables.Count == 0)
+    {
+        <p>No user tables with CDC were found.</p>
+    }
+    else
+    {
+        <form method="post" class="stack">
+            <input asp-for="Source" type="hidden" />
+            <input asp-for="Target" type="hidden" />
+            <div class="stack field">
+                <label asp-for="Name">Pipeline name</label>
+                <input asp-for="Name" required maxlength="100" />
+            </div>
+            <h2>Table mappings</h2>
+            <p class="muted">Select the CDC captures to replicate. Create the destination tables first and include every primary key column.</p>
+            @for (var index = 0; index < Model.Tables.Count; index++)
+            {
+                var table = Model.Catalog.FirstOrDefault(candidate => candidate.CaptureInstance == Model.Tables[index].Capture);
+                var keys = table?.Columns.Where(column => column.KeyOrder > 0).OrderBy(column => column.KeyOrder)
+                    .Select(column => column.Name).ToArray() ?? [];
+                <fieldset class="panel mapping">
+                    <legend>@(table?.DisplayName ?? Model.Tables[index].Capture)</legend>
+                    <input asp-for="Tables[index].Capture" type="hidden" />
+                    <label class="check"><input asp-for="Tables[index].Selected" /> Replicate <code>@Model.Tables[index].Capture</code></label>
+                    <p class="muted small">Primary key @(keys.Length == 0 ? "unavailable" : string.Join(", ", keys))</p>
+                    <div class="mapping-fields">
+                        <div class="stack field">
+                            <label asp-for="Tables[index].Schema">Target schema</label>
+                            <input asp-for="Tables[index].Schema" />
+                        </div>
+                        <div class="stack field">
+                            <label asp-for="Tables[index].Table">Target table</label>
+                            <input asp-for="Tables[index].Table" />
+                        </div>
+                        <div class="stack field">
+                            <label asp-for="Tables[index].Columns">Column mappings</label>
+                            <textarea asp-for="Tables[index].Columns" rows="4" spellcheck="false" aria-describedby="mapping-format"></textarea>
+                        </div>
+                    </div>
+                </fieldset>
+            }
+            <p id="mapping-format" class="muted small">Enter one <code>source_column=destination_column</code> mapping per line.</p>
+            <button type="submit" class="primary">Save pipeline</button>
+        </form>
+    }
+}
