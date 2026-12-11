@@ -53,6 +53,21 @@ public sealed class DashboardConfigurationTests
         Assert.Equal(input.Password, postgres.Password);
     }
 
+    [Theory]
+    [InlineData("Multiplexing=False;Write Coalescing Buffer Threshold Bytes=8192")]
+    [InlineData("multiplexing=true;WriteCoalescingBufferThresholdBytes=4096")]
+    public void OlderPostgresProfilesKeepCredentialsAndSessionSettings(string legacy)
+    {
+        const string connection = "Host=pg;Database=control;Password='value;Multiplexing=False';Pooling=False;Keepalive=30";
+        var settings = DatabaseConnections.Postgres($"{connection};{legacy}", 15);
+        Assert.Equal("value;Multiplexing=False", settings.Password);
+        Assert.False(settings.Pooling);
+        Assert.Equal(30, settings.KeepAlive);
+        Assert.Equal(15, settings.CommandTimeout);
+        Assert.Throws<ReplicationException>(() =>
+            DatabaseConnections.Postgres($"{connection};{legacy};InvalidOption=1", 15));
+    }
+
     [Fact]
     public void RoutesRequireAnExplicitDeliveryChoiceAndCompatibleSubscription()
     {
