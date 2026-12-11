@@ -35,6 +35,14 @@ else
                         <td>@row.Pipeline.Target</td>
                         <td>
                             <span class="status @Display.PhaseClass(row.Status.Phase)">@Display.Phase(row.Status.Phase)</span>
+                            @if (row.Status.CapacityWarning)
+                            {
+                                <span class="status failing">Capacity above 80%</span>
+                            }
+                            @if (row.Status.RetentionWarning)
+                            {
+                                <span class="status failing">Low CDC margin</span>
+                            }
                             @if (row.Status.CaptureError is not null)
                             {
                                 <span class="status failing">Capture failed</span>

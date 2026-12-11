@@ -139,7 +139,7 @@ internal sealed record CdcTransaction(Position Position, IReadOnlyList<Change> C
 
 internal sealed record CdcWindow(
     Position Head, DateTime SourceNow, Position Through, IReadOnlyList<CdcTransaction> Transactions,
-    IReadOnlyDictionary<string, Lsn> Min, int[] ChangeCounts);
+    IReadOnlyDictionary<string, Lsn> Min, int[] ChangeCounts, DateTime? RetentionStart = null);
 
 internal sealed record PipelineState(
     Position? Checkpoint, string? Signature, bool Paused, string? ReinitializeReason,

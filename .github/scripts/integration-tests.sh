@@ -59,3 +59,5 @@ if not tests or any(test.attrib["outcome"] != "Passed" for test in tests):
     raise SystemExit("Expected the database integration tests to run and pass.")
 print(f"Verified {len(tests)} integration test(s).")
 PY
+
+python3 .github/scripts/dashboard-smoke.py --postgres-container "$pg" --port "${pg_address##*:}" --sql-container "$sql"

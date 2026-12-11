@@ -14,6 +14,7 @@ namespace DataReplicator.Pages;
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 public sealed class BootstrapModel(ControlPlane control) : PageModel
 {
+    [BindProperty(SupportsGet = true)] public bool Recover { get; set; }
     [BindProperty] public bool Join { get; set; }
     [BindProperty] public string? Host { get; set; }
     [BindProperty, Range(1, 65535)] public int Port { get; set; } = 5432;
@@ -26,7 +27,7 @@ public sealed class BootstrapModel(ControlPlane control) : PageModel
     [BindProperty, StringLength(512, MinimumLength = 16)] public string? OperatorPassword { get; set; }
 
     // The first run has no existing administrator. Only the local service listener may claim it.
-    private bool Available => control.NeedsSetup
+    private bool Available => (Recover ? control.IsManaged : control.NeedsSetup)
         && HttpContext.Connection.RemoteIpAddress is { } peer && IPAddress.IsLoopback(peer)
         && (Request.Host.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
             || (IPAddress.TryParse(Request.Host.Host, out var host) && IPAddress.IsLoopback(host)))
@@ -53,7 +54,8 @@ public sealed class BootstrapModel(ControlPlane control) : PageModel
                 if (!string.IsNullOrEmpty(DatabasePassword)) builder.Password = DatabasePassword;
                 connection = builder.ConnectionString;
             }
-            await control.InitializeAsync(connection, AdminPassword, Join ? null : OperatorPassword, Join, token);
+            if (Recover) await control.RecoverAsync(connection, AdminPassword, token);
+            else await control.InitializeAsync(connection, AdminPassword, Join ? null : OperatorPassword, Join, token);
             return RedirectToPage("/Login");
         }
         catch (Exception error) when (!token.IsCancellationRequested)

@@ -11,6 +11,9 @@
     <div class="metric"><span>Status</span><strong class="status @Display.PhaseClass(status.Phase)">@Display.Phase(status.Phase)</strong></div>
     <div class="metric"><span>Capture head age</span><strong>@Display.Duration(status.CaptureLag)</strong></div>
     <div class="metric"><span>Apply lag</span><strong>@Display.Duration(status.ApplyLag)</strong></div>
+    <div class="metric"><span>CDC retention margin</span><strong>@Display.Duration(status.RetentionMargin)</strong>
+        <small>Checkpoint time above the latest CDC low watermark</small>
+    </div>
     <div class="metric"><span>Last applied</span>
         @if (status.AppliedAt is { } applied)
         {
@@ -39,7 +42,8 @@
     <h2>Distribution through @Model.Pipeline.Distributor</h2>
     <div class="metrics">
         <div class="metric"><span>Pending records</span><strong class="number">@(status.Backlog?.ToString("N0") ?? "-")</strong><small>Includes watermarks</small></div>
-        <div class="metric"><span>Stream data retained</span><strong class="number">@Display.Size(status.BacklogBytes)</strong><small>Across all subscribers</small></div>
+        <div class="metric"><span>Stream data retained</span><strong class="number">@Display.Size(status.BacklogBytes)</strong><small>Limit of @Display.Size(status.CapacityBytes) across all subscribers</small></div>
+        <div class="metric"><span>Distributor lag</span><strong>@Display.Duration(status.DistributionLag)</strong><small>Behind the SQL Server CDC head</small></div>
         <div class="metric"><span>Last capture</span>
             @if (status.CapturedAt is { } captured)
             {
@@ -61,6 +65,14 @@
     {
         <p class="notice">Delivery is paused. The distributor retains pending records for this target. Monitor stream capacity until delivery resumes.</p>
     }
+}
+@if (status.CapacityWarning)
+{
+    <p class="notice error" role="alert">At least 80% of the distributor payload budget is in use. Check paused subscribers, available disk space and SQL Server retention.</p>
+}
+@if (status.RetentionWarning)
+{
+    <p class="notice error" role="alert">The capture checkpoint is less than 30 minutes above the latest CDC low watermark. Check capture and cleanup immediately.</p>
 }
 @if (status.PendingAction is { } action)
 {

@@ -137,6 +137,31 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
             throw new ReplicationException("The distributor cannot acknowledge this destination checkpoint. Check restore history.");
     }
 
+    // A lost CDC interval can only be crossed after every enabled destination
+    // has published and acknowledged a fresh snapshot on the same lineage.
+    // Use the earliest such snapshot so no subscriber misses a later change.
+    public async Task<bool> TryRebaseAsync(StreamState previous, CancellationToken token)
+    {
+        await using var command = Command("""
+            WITH eligible AS (
+                SELECT snapshot_lsn FROM data_replicator_distributor.consumers
+                WHERE stream_id=@id AND enabled
+                ORDER BY snapshot_lsn ASC NULLS FIRST LIMIT 1
+            )
+            UPDATE data_replicator_distributor.streams s
+            SET captured_lsn=e.snapshot_lsn, floor_lsn=e.snapshot_lsn,
+                captured_at=clock_timestamp(),source_time=NULL,capture_node=@node
+            FROM eligible e
+            WHERE s.stream_id=@id AND captured_lsn=@prior AND e.snapshot_lsn>@prior
+              AND NOT EXISTS (SELECT FROM data_replicator_distributor.consumers
+                WHERE stream_id=@id AND enabled AND
+                  (applied_lsn IS NULL OR snapshot_lsn IS NULL OR applied_lsn < snapshot_lsn))
+            """);
+        command.Parameters.AddWithValue("prior", previous.Captured.Lsn.ToArray());
+        command.Parameters.AddWithValue("node", Environment.MachineName);
+        return await command.ExecuteNonQueryAsync(token) == 1;
+    }
+
     // Called by the sole publisher under the stream transaction lock. Delete a
     // bounded prefix only. NULL acknowledgements and paused subscribers pin it.
     public async Task<long> PruneAsync(int hours, CancellationToken token)

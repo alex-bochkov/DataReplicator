@@ -23,4 +23,8 @@
             <button type="submit" class="primary">Sign in</button>
         </form>
     }
+    @if (Model.Managed)
+    {
+        <p><a asp-page="/Bootstrap" asp-route-recover="true">Update the control connection on this server</a> (local administrator access)</p>
+    }
 </section>

@@ -60,6 +60,18 @@ internal static class ClusterRuntime
         await cmd.ExecuteNonQueryAsync(token);
     }
 
+    internal const string Interruption = "An action was interrupted by failover. Verify its result before retrying.";
+
+    public static async Task<List<Guid>> InterruptedAsync(NpgsqlConnection db, CancellationToken token)
+    {
+        var results = new List<Guid>();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT pipeline_id FROM data_replicator_control.runtime WHERE interrupted", db);
+        await using var rows = await cmd.ExecuteReaderAsync(token);
+        while (await rows.ReadAsync(token)) results.Add(rows.GetGuid(0));
+        return results;
+    }
+
     public static async Task<bool> QueueAsync(NpgsqlConnection db, Guid pipeline, PipelineAction action, Guid node, CancellationToken token)
     {
         await using var tx = await db.BeginTransactionAsync(token);
@@ -116,7 +128,7 @@ internal static class ClusterRuntime
         {
             var view = JsonSerializer.Deserialize<PipelineView>(row.GetString(1))!;
             if (row.GetBoolean(2)) view = view with { Phase = PipelinePhase.Waiting, Error = "No recent update from the active worker." };
-            if (row.GetBoolean(3)) view = view with { ActionError = "An action was interrupted by failover. Verify its result before retrying." };
+            if (row.GetBoolean(3)) view = view with { ActionError = Interruption };
             result.Add(row.GetGuid(0), view);
         }
         return result;

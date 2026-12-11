@@ -123,7 +123,22 @@ public sealed class ControlPlaneIntegrationTests
             var restarted = Controller("first");
             Assert.Equal(first.NodeId, restarted.NodeId);
             Assert.False(restarted.NeedsSetup);
+            Assert.False(restarted.Ready);
+            await Assert.ThrowsAsync<ReplicationException>(() => restarted.RecoverAsync(db, operatorPassword, token));
+            Assert.Equal(0L, restarted.ConnectionVersion);
+            var updated = new NpgsqlConnectionStringBuilder(db) { KeepAlive = 30 }.ConnectionString;
+            await restarted.RecoverAsync(updated, adminPassword, token);
+            Assert.Equal(1L, restarted.ConnectionVersion);
+            Assert.Equal(first.NodeId, restarted.NodeId);
+            Assert.True(restarted.Ready);
+            restarted = Controller("first");
             await restarted.RefreshAsync(token);
+            await using (var dedicated = await restarted.OpenControlConnectionAsync(token, dedicated: true))
+            {
+                var opened = new NpgsqlConnectionStringBuilder(dedicated.ConnectionString);
+                Assert.False(opened.Pooling);
+                Assert.Equal(30, opened.KeepAlive);
+            }
             Assert.Equal("Admin", restarted.Authenticate(adminPassword));
             Assert.Equal(12, restarted.Value.PollSeconds);
             Assert.Equal(db, restarted.Value.Distributors["test-queue"]);

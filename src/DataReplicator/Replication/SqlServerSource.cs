@@ -43,11 +43,11 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
             throw new ReinitializationRequiredException("The SQL Server capture head moved behind the saved checkpoint.");
         }
 
-        var minimums = await RetentionAsync(connection, transaction, pipeline, after, token);
+        var (minimums, retentionStart) = await RetentionAsync(connection, transaction, pipeline, after, token);
         var upper = limit is { } ceiling && ceiling < head.Lsn ? ceiling : head.Lsn;
         if (upper <= after.Lsn)
         {
-            return new CdcWindow(head, sourceNow, after, [], minimums, new int[pipeline.Tables.Length]);
+            return new CdcWindow(head, sourceNow, after, [], minimums, new int[pipeline.Tables.Length], retentionStart);
         }
 
         var positions = await ReadPositionsAsync(connection, transaction, after.Lsn, upper, token);
@@ -97,7 +97,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
                 }
 
                 await transaction.CommitAsync(token);
-                return new CdcWindow(head, sourceNow, through, transactions, minimums, changeCounts);
+                return new CdcWindow(head, sourceNow, through, transactions, minimums, changeCounts, retentionStart);
             }
 
             if (count == 1)
@@ -343,18 +343,21 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         return (new Position(lsn, row.IsDBNull(1) ? null : row.GetDateTime(1)), row.GetDateTime(2));
     }
 
-    private async Task<Dictionary<string, Lsn>> RetentionAsync(
+    private async Task<(Dictionary<string, Lsn>, DateTime?)> RetentionAsync(
         SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline, Position after, CancellationToken token)
     {
         await using var command = Command(connection, transaction, """
             SELECT ct.capture_instance, sys.fn_cdc_get_min_lsn(ct.capture_instance),
-                   sys.fn_cdc_increment_lsn(@checkpoint)
+                   sys.fn_cdc_increment_lsn(@checkpoint),
+                   sys.fn_cdc_map_lsn_to_time(sys.fn_cdc_get_min_lsn(ct.capture_instance))
             FROM cdc.change_tables AS ct
             """);
         command.Parameters.Add("@checkpoint", SqlDbType.Binary, 10).Value = after.Lsn.ToArray();
         await using var reader = await command.ExecuteReaderAsync(token);
         var selected = pipeline.Tables.Select(table => table.Source.CaptureInstance).ToHashSet(StringComparer.Ordinal);
         var minimums = new Dictionary<string, Lsn>(StringComparer.Ordinal);
+        DateTime? latestStart = null;
+        var hasAllTimes = true;
         while (await reader.ReadAsync(token))
         {
             var capture = reader.GetString(0);
@@ -375,6 +378,8 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
                     $"CDC retention advanced past the checkpoint for {capture}. Oldest retained LSN is {minimum}.");
             }
 
+            if (reader.IsDBNull(3)) hasAllTimes = false;
+            else if (latestStart is null || latestStart < reader.GetDateTime(3)) latestStart = reader.GetDateTime(3);
             minimums.Add(capture, minimum);
         }
 
@@ -383,7 +388,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
             throw new ReinitializationRequiredException("A configured capture instance is missing.");
         }
 
-        return minimums;
+        return (minimums, hasAllTimes ? latestStart : null);
     }
 
     private async Task<List<Position>> ReadPositionsAsync(

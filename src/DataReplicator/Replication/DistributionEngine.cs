@@ -5,9 +5,8 @@ namespace DataReplicator.Replication;
 public sealed partial class ReplicationEngine
 {
     // Names may differ even if DNS aliases point to the same server.
-    private async Task CheckSeparateAsync(NpgsqlConnection distributor, string targetName, CancellationToken token)
+    private static async Task CheckSeparateAsync(NpgsqlConnection distributor, NpgsqlConnection target, CancellationToken token)
     {
-        await using var target = await connections.Target(targetName).OpenConnectionAsync(token);
         if (distributor.Database != target.Database) return;
         static async Task<string> ServerAsync(NpgsqlConnection db, CancellationToken token)
         {
@@ -29,6 +28,7 @@ public sealed partial class ReplicationEngine
         if (!await store.LockAsync(false, token)) return false;
         var state = await store.ReadAsync(token);
         if (state is null) return false; // First subscriber still awaiting its snapshot.
+        run.SetStream(state);
         var freed = await store.PruneAsync(options.RetentionHours, token);
         if (freed > 0)
         {
@@ -38,7 +38,19 @@ public sealed partial class ReplicationEngine
         }
 
         var plan = CapturePlan.Create(pipeline, state.Schema);
-        var window = await Source(pipeline.Source).ReadWindowAsync(plan, state.Captured, null, token);
+        var source = Source(pipeline.Source);
+        CdcWindow window;
+        try
+        {
+            window = await source.ReadWindowAsync(plan, state.Captured, null, token);
+        }
+        catch (ReinitializationRequiredException)
+        {
+            if (SqlServerSource.Signature(await source.InspectAsync(token), pipeline) != plan.SourceSignature
+                || !await store.TryRebaseAsync(state, token)) throw;
+            await tx.CommitAsync(token);
+            return true;
+        }
         await store.PublishAsync(state, window, options.DistributorLimitMiB * 1024L * 1024, token);
         await tx.CommitAsync(token);
         run.SetCaptured(plan, window);
@@ -68,7 +80,11 @@ public sealed partial class ReplicationEngine
 
         // A previous process may have committed to the target and died before
         // acknowledging. Repair the hint from the authoritative target, never vice versa.
-        if (stream.Acknowledged != checkpoint.Lsn) await store.AcknowledgeAsync(checkpoint, token);
+        if (stream.Acknowledged != checkpoint.Lsn)
+        {
+            await store.AcknowledgeAsync(checkpoint, token);
+            run.SetStream(await CheckSubscriberAsync(store, checkpoint, token));
+        }
         if (state.Paused)
         {
             if (action == PipelineAction.Validate) run.SetActionError("Resume this subscriber before validation.");
@@ -85,6 +101,11 @@ public sealed partial class ReplicationEngine
 
         var budget = settings.Value.WindowTransactions;
         var reached = await DrainAsync(bound, target, store, stream, checkpoint, null, budget, run, token);
+        if (state.LastError is not null && reached == checkpoint && checkpoint.Lsn >= stream.Captured.Lsn)
+        {
+            await target.ClearFailureAsync(token);
+            run.ClearFailure();
+        }
         return reached.Lsn < stream.Captured.Lsn;
     }
 

@@ -23,8 +23,15 @@ public sealed record PipelineView(
     DateTime? AppliedAt = null, DateTime? ValidatedAt = null, string? Error = null, string? FailedLsn = null,
     string? ActionError = null, PipelineAction? PendingAction = null, TableProgress[]? Tables = null,
     string? DistributedThrough = null, long? Backlog = null, string? CaptureError = null, DateTime? CapturedAt = null,
-    string? CaptureOwner = null, string? ApplyOwner = null, long? BacklogBytes = null)
+    string? CaptureOwner = null, string? ApplyOwner = null, long? BacklogBytes = null,
+    TimeSpan? RetentionMargin = null, TimeSpan? DistributionLag = null, long? CapacityBytes = null)
 {
+    public bool CapacityWarning => CapacityBytes is > 0 && BacklogBytes >= CapacityBytes * 0.8;
+    public bool RetentionWarning => RetentionMargin is { TotalMinutes: < 30 } &&
+        (DistributionLag ?? ApplyLag) is { TotalMinutes: >= 1 };
+    public bool HasAlert => CaptureError is not null || Error is not null || CapacityWarning || RetentionWarning
+        || Phase is PipelinePhase.Retrying or PipelinePhase.ReinitializationRequired or PipelinePhase.Waiting
+        || Tables?.Any(t => t.Validation is { Matches: false }) == true;
     public bool IsBusy => PendingAction is not null || Phase is PipelinePhase.Loading or PipelinePhase.CatchingUp
         or PipelinePhase.Publishing or PipelinePhase.Validating;
 }
@@ -109,6 +116,8 @@ internal sealed class PipelineRun(PipelineDefinition definition)
         {
             CaptureHead = window.Head.Lsn.ToString(), CaptureLag = Lag(window.SourceNow, window.Head.SourceTime),
             CaptureError = null, CaptureOwner = Environment.MachineName, DistributedThrough = window.Through.Lsn.ToString(),
+            RetentionMargin = Lag(window.Through.SourceTime, window.RetentionStart),
+            DistributionLag = Lag(window.Head.SourceTime, window.Through.SourceTime),
             ApplyLag = Lag(window.Head.SourceTime, lastCheckpoint?.SourceTime),
             Tables = current.Tables!.Select((table, index) => table with
             {
@@ -129,6 +138,7 @@ internal sealed class PipelineRun(PipelineDefinition definition)
         captureHead = window.Head;
         Update(current => current with
         {
+            RetentionMargin = Lag(lastCheckpoint?.SourceTime, window.RetentionStart),
             CaptureHead = window.Head.Lsn.IsZero ? null : window.Head.Lsn.ToString(),
             CaptureLag = Lag(window.SourceNow, window.Head.SourceTime),
             ApplyLag = Lag(window.Head.SourceTime, lastCheckpoint?.SourceTime),
@@ -204,21 +214,27 @@ public sealed class PipelineWorker(
     public bool IsLeader => leader;
     public bool IsHealthy => Interlocked.Read(ref refreshed) is var stamp && stamp != 0
         && Environment.TickCount64 - stamp < 15000;
-    public bool ReplicationHealthy => IsHealthy && catalog.All.All(p =>
-        View(p) is { CaptureError: null, Error: null, Phase: not (PipelinePhase.Retrying or PipelinePhase.ReinitializationRequired) });
+    public bool ReplicationHealthy => IsHealthy && catalog.All.All(p => !View(p).HasAlert);
 
     public PipelineView View(PipelineDefinition definition)
     {
         if (!leader && control?.IsManaged == true && remote.TryGetValue(definition.Id, out var status)) return status;
         var local = RunFor(definition).View;
         if (definition.Distributor is null) return local;
+        local = local with { CapacityBytes = options.Value.DistributorLimitMiB * 1024L * 1024 };
         var first = catalog.All.FirstOrDefault(p => p.Distributor is not null && p.EffectiveStreamId == definition.EffectiveStreamId);
         if (first is null || first.Id == definition.Id) return local;
         var capture = RunFor(first).View;
         return local with
         {
             CaptureError = capture.CaptureError, CaptureLag = capture.CaptureLag, CaptureHead = capture.CaptureHead,
-            CaptureOwner = capture.CaptureOwner, DistributedThrough = capture.DistributedThrough
+            CaptureOwner = capture.CaptureOwner, DistributedThrough = capture.DistributedThrough,
+            RetentionMargin = capture.RetentionMargin, DistributionLag = capture.DistributionLag,
+            BacklogBytes = capture.BacklogBytes ?? local.BacklogBytes,
+            Tables = local.Tables!.Select((table,index) => table with
+            {
+                MinimumLsn = capture.Tables![index].MinimumLsn ?? table.MinimumLsn
+            }).ToArray()
         };
     }
 
@@ -236,6 +252,7 @@ public sealed class PipelineWorker(
         var workers = new Dictionary<(Guid Id, bool Capture), Task>();
         CancellationTokenSource? active = null;
         NpgsqlConnection? session = null;
+        long connectionVersion = 0;
         async Task RelinquishAsync()
         {
             leader = false;
@@ -268,6 +285,11 @@ public sealed class PipelineWorker(
                     await catalog.RefreshAsync(poll.Token);
                     if (control?.IsManaged == true)
                     {
+                        if (connectionVersion != control.ConnectionVersion)
+                        {
+                            await RelinquishAsync();
+                            connectionVersion = control.ConnectionVersion;
+                        }
                         if (session is null)
                         {
                             session = await control.OpenControlConnectionAsync(poll.Token, dedicated: true);
@@ -281,6 +303,11 @@ public sealed class PipelineWorker(
                         if (!leader && control.AllowWork && await ClusterRuntime.TryLeadAsync(session, poll.Token))
                         {
                             await ClusterRuntime.RecoverAsync(session, poll.Token);
+                            foreach (var id in await ClusterRuntime.InterruptedAsync(session, poll.Token))
+                            {
+                                if (catalog.Find(id) is { } interrupted)
+                                    RunFor(interrupted).SetActionError(ClusterRuntime.Interruption);
+                            }
                             leader = true;
                         }
                         if (leader)

@@ -26,6 +26,7 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
     private volatile Snapshot snapshot;
     private volatile bool enabled;
     private long lastBeat;
+    private long connectionVersion;
 
     public ControlPlane(IOptionsMonitor<ReplicationOptions> defaults, IDataProtectionProvider protection,
         NodeStorage storage, IWebHostEnvironment environment)
@@ -45,6 +46,7 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
     }
 
     public bool IsManaged => node is not null;
+    public long ConnectionVersion => Interlocked.Read(ref connectionVersion);
     public bool AllowWork => IsManaged ? enabled && Ready : legacy;
     public bool NeedsSetup => !legacy && node is null;
     public bool Ready => IsManaged ? snapshot.Revision > 0 : Value.OperatorPassword is { Length: >= 16 and <= 512 };
@@ -143,25 +145,90 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
             register.Parameters.AddWithValue(Environment.MachineName);
             await register.ExecuteNonQueryAsync(token);
             await AuditAsync(db, tx, access.Id, initial.Revision, join ? "Join node" : "Create site", token);
-            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                await File.WriteAllBytesAsync(temporary, protector.Protect(JsonSerializer.SerializeToUtf8Bytes(access)), token);
-                await tx.CommitAsync(token);
-                File.Move(temporary, path);
-                snapshot = initial;
-                node = access;
-                enabled = true;
-            }
-            finally
-            {
-                File.Delete(temporary);
-            }
+            await PersistNodeAsync(access, initial, true, tx, replace: false, token);
         }
         finally
         {
             gate.Release();
+        }
+    }
+
+    // Verify against the protected local node before opening a connection. This also works
+    // after a restart if the old database password expired and no catalog could be loaded.
+    internal async Task RecoverAsync(string connectionString, string password, CancellationToken token)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            var prior = node ?? throw new ReplicationException("Configure this node before updating its connection.");
+            var proof = Derive(password, prior.Salt);
+            try
+            {
+                if (!CryptographicOperations.FixedTimeEquals(proof, prior.EncryptionKey))
+                    throw new ReplicationException("The administrator password did not match.");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(proof);
+            }
+            var builder = DatabaseConnections.Postgres(connectionString, 15);
+            builder.Timeout = 15;
+            var access = prior with { Connection = builder.ConnectionString };
+            await using var db = new NpgsqlConnection(access.Connection);
+            await db.OpenAsync(token);
+            await using var tx = await db.BeginTransactionAsync(token);
+            Snapshot current;
+            bool workerEnabled;
+            await using var read = new NpgsqlCommand("""
+                SELECT c.revision, c.payload, n.enabled
+                FROM data_replicator_control.catalog c JOIN data_replicator_control.nodes n ON n.node_id=$1
+                WHERE c.site=$2 AND c.salt=$3 AND c.singleton FOR UPDATE OF c
+                """, db, tx);
+            read.Parameters.AddWithValue(access.Id);
+            read.Parameters.AddWithValue(access.Site);
+            read.Parameters.AddWithValue(access.Salt);
+            await using (var row = await read.ExecuteReaderAsync(token))
+            {
+                if (!await row.ReadAsync(token) || row.GetInt64(0) < snapshot.Revision)
+                    throw new ReplicationException("Reconnect to the current catalog for this node.");
+                current = Decode(access, row.GetInt64(0), row.GetFieldValue<byte[]>(1));
+                workerEnabled = row.GetBoolean(2);
+            }
+            await AuditAsync(db, tx, access.Id, current.Revision, "Update node control connection", token);
+            await PersistNodeAsync(access, current, workerEnabled, tx, replace: true, token);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task PersistNodeAsync(Node access, Snapshot current, bool workerEnabled, NpgsqlTransaction tx,
+        bool replace, CancellationToken token)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var plaintext = JsonSerializer.SerializeToUtf8Bytes(access);
+            try
+            {
+                await File.WriteAllBytesAsync(temporary, protector.Protect(plaintext), token);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plaintext);
+            }
+            await tx.CommitAsync(token);
+            File.Move(temporary, path, overwrite: replace);
+            snapshot = current;
+            node = access;
+            enabled = workerEnabled;
+            if (replace) Interlocked.Increment(ref connectionVersion);
+        }
+        finally
+        {
+            File.Delete(temporary);
         }
     }
 
@@ -325,10 +392,10 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
     // endpoint removal. A concurrent node cannot overwrite a new pipeline or remove its alias.
     private async Task AccessAsync(string? operation, Func<Catalog, Catalog>? change, CancellationToken token)
     {
-        var access = node ?? throw new ReplicationException("This operation requires a shared control database.");
         await gate.WaitAsync(token);
         try
         {
+            var access = node ?? throw new ReplicationException("This operation requires a shared control database.");
             await using var db = await OpenControlConnectionAsync(token);
             await using var tx = change is not null ? await db.BeginTransactionAsync(token) : null;
             if (change is null && (lastBeat == 0 || Environment.TickCount64 - lastBeat >= 5000))

@@ -22,13 +22,13 @@ public sealed partial class ReplicationEngine(
     public async Task CheckDefinitionAsync(PipelineDefinition pipeline, CancellationToken token)
     {
         PipelineCatalog.ValidateCatalog([pipeline], settings.Value);
+        var source = Source(pipeline.Source);
+        await using var connection = await connections.Target(pipeline.Target).OpenConnectionAsync(token);
         if (pipeline.Distributor is { } name)
         {
             await using var db = await connections.Distributor(name).OpenConnectionAsync(token);
-            await CheckSeparateAsync(db, pipeline.Target, token);
+            await CheckSeparateAsync(db, connection, token);
         }
-        var source = Source(pipeline.Source);
-        await using var connection = await connections.Target(pipeline.Target).OpenConnectionAsync(token);
         await BindAsync(pipeline, source, new PostgresTarget(connection, pipeline.Id), null, token);
     }
 
@@ -114,6 +114,11 @@ public sealed partial class ReplicationEngine(
                 run.SetWindow(bound, window);
                 var reached = await ApplyLiveAsync(bound, target, window, state.Checkpoint, run,
                     stopForAction: true, token);
+                if (state.LastError is not null && reached == state.Checkpoint && reached.Lsn == window.Head.Lsn)
+                {
+                    await target.ClearFailureAsync(token);
+                    run.ClearFailure();
+                }
                 return reached.Lsn < window.Head.Lsn;
             }
             catch (Exception exception) when (!token.IsCancellationRequested)
@@ -213,7 +218,7 @@ public sealed partial class ReplicationEngine(
         if (definition.Distributor is { } distributor)
         {
             await using var db = await connections.Distributor(distributor).OpenConnectionAsync(token);
-            await CheckSeparateAsync(db, definition.Target, token);
+            await CheckSeparateAsync(db, target.Connection, token);
             var store = new PostgresDistributor(db, definition);
             var selected = definition.Tables.Select(t => t.CaptureInstance).Append(SqlServerSource.MarkerCapture).ToHashSet();
             var projection = schema with { Tables = schema.Tables.Where(t => selected.Contains(t.CaptureInstance)).ToArray() };

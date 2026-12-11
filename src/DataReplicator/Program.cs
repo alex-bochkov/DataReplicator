@@ -55,10 +55,20 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     });
 builder.Services.AddAuthorization(options =>
     options.AddPolicy("Administration", policy => policy.RequireRole("Admin")));
-builder.Services.AddRateLimiter(options => options.AddPolicy("login", context =>
-    RateLimitPartition.GetFixedWindowLimiter(
-        context.Connection.RemoteIpAddress?.ToString() ?? "local",
-        _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) })));
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("login", context =>
+    {
+        var request = context.Request;
+        if (!HttpMethods.IsPost(request.Method)
+            || (request.Path.Equals("/Login", StringComparison.OrdinalIgnoreCase) && request.Query["handler"] == "SignOut"))
+            return RateLimitPartition.GetNoLimiter("read");
+        return RateLimitPartition.GetFixedWindowLimiter(
+            context.Connection.RemoteIpAddress?.ToString() ?? "local",
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) });
+    });
+});
 builder.Services.AddRazorPages(options =>
 {
     options.Conventions.AuthorizeFolder("/");
