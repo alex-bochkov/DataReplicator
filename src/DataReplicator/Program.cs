@@ -3,6 +3,7 @@ using DataReplicator.Replication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Host.UseWindowsService();
 
 builder.Services.AddOptions<ReplicationOptions>()
     .BindConfiguration("Replication")
