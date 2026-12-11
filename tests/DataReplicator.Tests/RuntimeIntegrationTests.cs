@@ -82,6 +82,8 @@ public sealed class RuntimeIntegrationTests
             Assert.Equal(next, (await first.NextAsync(bound, start.Lsn, end.Lsn, token)).Position);
             Assert.Equal(end, (await first.NextAsync(bound, next.Lsn, end.Lsn, token)).Position);
             await first.AcknowledgeAsync(end, token);
+            await Assert.ThrowsAsync<ReplicationException>(() => first.RegisterAsync(schema, "source", next, token));
+            Assert.Equal(start.Lsn, (await first.ReadAsync(token))!.Snapshot);
             Assert.Equal(0, await first.PruneAsync(0, token));
             await other.AcknowledgeAsync(next, token);
             Assert.Equal(26, await first.PruneAsync(0, token));

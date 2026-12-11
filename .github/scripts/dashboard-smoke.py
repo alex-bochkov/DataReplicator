@@ -110,6 +110,35 @@ class PipelineProbe:
     def update(self, label):
         self.sql(f"UPDATE dbo.Items SET Label=N'{label}' WHERE Id=1")
 
+    def write_ledger(self):
+        # More source commits than one capture or apply window. A final row
+        # comparison alone could hide a missed intermediate transaction.
+        self.sql("""
+            SET NOCOUNT ON;
+            SET XACT_ABORT ON;
+            DECLARE @i int=2;
+            WHILE @i <= 129
+            BEGIN
+                BEGIN TRANSACTION;
+                INSERT INTO dbo.Items VALUES (@i, CONCAT(N'commit-', @i));
+                UPDATE dbo.Items SET Label=CONCAT(N'written-', @i) WHERE Id=1;
+                COMMIT;
+                SET @i += 1;
+            END;
+            BEGIN TRANSACTION;
+            INSERT INTO dbo.Items VALUES (130, N'rolled back');
+            ROLLBACK;
+            UPDATE dbo.Items SET Label=N'handoff' WHERE Id=1;
+        """)
+
+    def verify_ledger(self, label):
+        def complete():
+            actual = self.query("SELECT id, label FROM public.items ORDER BY id", self.target).splitlines()
+            expected = [f"1|{label}"] + [f"{i}|commit-{i}" for i in range(2, 130)]
+            return actual == expected
+
+        wait_for(complete, f"Ledger missing, duplicated or out of order at {label}", timeout=120)
+
     def verify(self, label):
         def applied():
             return self.query("SELECT id, label FROM public.items ORDER BY id", self.target) == f"1|{label}"
@@ -285,16 +314,16 @@ def verify_failover(first, second, pipeline):
     if pipeline:
         pipeline.update("standby")
         pipeline.verify("standby")
-        pipeline.update("handoff")
+        pipeline.write_ledger()
     # Terminate only the disposable leader. No graceful release of its worker session.
     second.proc.kill()
     second.proc.wait(timeout=10)
     wait_for(lambda: "Active" in state(first), "The survivor did not take over after abrupt worker loss")
     if pipeline:
-        pipeline.verify("handoff")
+        pipeline.verify_ledger("handoff")
         pipeline.update("recovered")
-        pipeline.verify("recovered")
-        print("Verified CDC after planned takeover, during leader termination and after recovery")
+        pipeline.verify_ledger("recovered")
+        print("Verified 128 committed ledger rows, excluded a rollback, and verified delivery after leader termination")
     print("Verified shared settings, two heartbeats, planned failover and recovery after leader termination")
 
 

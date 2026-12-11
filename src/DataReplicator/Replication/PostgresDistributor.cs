@@ -98,6 +98,8 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         await using var tx = await db.BeginTransactionAsync(token);
         await LockAsync(true, token);
         var existing = await ReadAsync(token);
+        if (existing?.Acknowledged > snapshot.Lsn)
+            throw new ReplicationException("The proposed snapshot precedes this consumer's acknowledged checkpoint. Check restore history.");
         if (existing is not null && (existing.Floor > snapshot.Lsn || Signature(existing.Schema) != Signature(schema)))
             throw new ReplicationException("Snapshot and distributor lineage differ. Use a new stream for a changed source.");
 

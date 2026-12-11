@@ -206,6 +206,11 @@ public sealed partial class ReplicationEngine(
             }
         }
 
+        if (previous.Signature == bound.Signature && previous.Checkpoint?.Lsn > checkpoint.Lsn)
+        {
+            throw new ReplicationException("The snapshot is older than the destination checkpoint. Verify source restore history.");
+        }
+
         run.SetPhase(PipelinePhase.Publishing, "Publishing the staged tables and the checkpoint together.");
         await target.LockForPublishAsync(bound, transaction, token);
         var current = await BindAsync(definition, source, target, transaction, token);
