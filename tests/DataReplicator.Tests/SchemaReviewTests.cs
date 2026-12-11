@@ -104,6 +104,66 @@ public sealed class SchemaReviewTests
             Assert.Empty(await SchemaReview.ReadAsync(reader, Guid.NewGuid(), token));
         });
 
+    [Fact(Skip = "Requires disposable PostgreSQL", SkipUnless = nameof(Configured))]
+    public Task DistributorUpgradePreservesLegacyCheckpointsAndQueuedData() =>
+        RuntimeIntegrationTests.WithDatabase(async (db, _, token) =>
+        {
+            var store = new PostgresDistributor(db, Pipeline);
+            var oldSchema = Original with { Tables = [Parent, Parent with
+                { CaptureInstance = "dbo_DataReplicatorMarker", Name = "DataReplicatorMarker", SourceId = 102, ChangeId = 202 }] };
+            var start = new Position(new Lsn(Convert.FromHexString("00000000000000000001")), null);
+            var queued = new Position(new Lsn(Convert.FromHexString("00000000000000000012")), null);
+            var next = new Position(new Lsn(Convert.FromHexString("00000000000000000015")), null);
+            await store.RegisterAsync(oldSchema, "source", start, token);
+            await store.AcknowledgeAsync(start, token);
+            async Task CaptureAsync(Position position, int id)
+            {
+                await using var tx = await db.BeginTransactionAsync(token);
+                Assert.True(await store.LockAsync(false, token));
+                var row = new Change(0, ChangeOperation.Insert, [id, "row"], null);
+                var window = new CdcWindow(position, DateTime.UtcNow, position,
+                    [new CdcTransaction(position, [row])], new Dictionary<string, Lsn>(), [1]);
+                await store.PublishAsync((await store.ReadAsync(token))!, window, 1024, token);
+                await tx.CommitAsync(token);
+            }
+            await CaptureAsync(queued, 42);
+
+            // Reconstruct the v1 catalog with the original capture fingerprint.
+            var signature = BoundPipeline.Fingerprint(new
+            {
+                Source = BoundPipeline.Fingerprint(new
+                    { oldSchema.DatabaseId, oldSchema.RecoveryFork, oldSchema.SnapshotEnabled, oldSchema.Tables }),
+                Projection = Pipeline.Tables.Select(t => new { t.CaptureInstance, Names = t.Columns.Select(c => c.Source) })
+            });
+            await using var oldVersion = new NpgsqlCommand("""
+                DROP TABLE data_replicator_distributor.markers, data_replicator_distributor.schema_reviews;
+                DELETE FROM data_replicator_distributor.schema_version WHERE version=2;
+                UPDATE data_replicator_distributor.streams SET capture_signature=@signature;
+                CREATE TABLE parent (id integer PRIMARY KEY, label text);
+                """, db);
+            oldVersion.Parameters.AddWithValue("signature", signature);
+            await oldVersion.ExecuteNonQueryAsync(token);
+            await store.EnsureAsync(token);
+            await store.EnsureAsync(token);
+            var state = (await store.ReadAsync(token))!;
+            Assert.Equal(queued, state.Captured);
+            Assert.Equal(start.Lsn, state.Acknowledged);
+            Assert.Equal(start.Lsn, state.Snapshot);
+            Assert.Equal(SqlServerSource.Signature(Original, Pipeline), CapturePlan.Create(Pipeline, state.Schema).SourceSignature);
+            var target = new PostgresTarget(db, Pipeline.Id);
+            var bound = await ReplicationEngine.BindSchemaAsync(Pipeline, state.Schema, target, null, token);
+            Assert.NotNull(bound.LegacySignature);
+            var legacy = bound.RequireSignature(bound.LegacySignature);
+            Assert.Equal(bound.LegacySignature, legacy.Signature);
+            Assert.Throws<ReinitializationRequiredException>(() => bound.RequireSignature("unknown"));
+            await CaptureAsync(next, 43);
+            Assert.Equal(42, Assert.Single((await store.NextAsync(legacy, start.Lsn, next.Lsn, token)).Changes).Values[0]);
+            Assert.Equal(43, Assert.Single((await store.NextAsync(legacy, queued.Lsn, next.Lsn, token)).Changes).Values[0]);
+            await store.RecordMarkerAsync("validation", new SnapshotBoundary(queued, next, DateTimeOffset.UtcNow), token);
+            Assert.Empty(await SchemaReview.ReadAsync(db, Pipeline.EffectiveStreamId, token));
+            Assert.Equal(start.Lsn, (await store.ReadAsync(token))!.Acknowledged);
+        });
+
     [Fact]
     public void ReviewIsAdminOnly()
     {

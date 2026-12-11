@@ -130,6 +130,9 @@ class PipelineProbe:
         check("Start snapshot" in page and "via Distributor" in page, "Could not create the distributed pipeline")
         link = re.search(r'href="(/Pipeline/[a-f0-9-]+)"', node.request("/"), re.I)
         check(link, "Pipeline link missing from the dashboard")
+        review_link = re.search(r'href="(/Schema/[a-f0-9-]+)"', page, re.I)
+        check(review_link, "Missing schema review link")
+        self.review_url = review_link.group(1)
         result = node.post(link.group(1), {"action": "Initialize", "confirmed": "true"}, page)
         check("Action queued" in result, "Snapshot request was rejected")
         # Only the disposable fixture writer generates ordinary activity in a
@@ -152,6 +155,24 @@ class PipelineProbe:
                                     "WHERE kind='snapshot' AND upper_lsn > lower_lsn", self.name) == "1",
                  "The distributor must record one completed snapshot interval")
         print("Verified SELECT-only SQL Server discovery, snapshot publication and PostgreSQL distributor marker")
+
+    def verify_schema_review(self, node):
+        check("No blocked schema changes" in node.request(self.review_url), "Unexpected initial schema history")
+        # An external schema deployment is simulated by the test fixture administrator.
+        self.sql("ALTER TABLE dbo.Items ADD PendingField int NULL;")
+        self.sql("UPDATE dbo.Items SET PendingField=1, Label=N'after DDL' WHERE Id=1;")
+
+        def recorded():
+            page = node.request(self.review_url)
+            return "PendingField" in page and "outside this CDC capture" in page and "First pending DDL LSN" in page
+
+        wait_for(recorded, "The admin dashboard did not show the uncaptured field", timeout=90)
+        check(self.query("SELECT label FROM public.items WHERE id=1", self.target) == "recovered",
+              "Delivery skipped past an unreviewed schema change")
+        check(self.query("SELECT count(*) FROM data_replicator_distributor.schema_reviews "
+                         "WHERE ddl_lsn IS NOT NULL AND after_lsn < ddl_lsn", self.name) == "1",
+              "Expected a single pending DDL observation with its prior checkpoint")
+        print("Verified schema review in the dashboard and preserved delivery checkpoint after source DDL")
 
     def update(self, label):
         self.sql(f"UPDATE dbo.Items SET Label=N'{label}' WHERE Id=1")
@@ -373,9 +394,11 @@ def verify_failover(first, second, pipeline):
     print("Verified shared settings, two heartbeats, planned failover and recovery after leader termination")
 
 
-def verify_access(first, admin, operator, connection):
+def verify_access(first, admin, operator, connection, pipeline):
     login = first.post("/Login?handler=SignOut", {}, first.request("/"))
     check("Replication pipelines" in first.post("/Login", {"Password": operator}, login), "Operator sign-in failed")
+    if pipeline:
+        first.request(pipeline.review_url, status=403)
     for page in ("/Connections", "/Settings", "/Cluster", "/Setup"):
         first.request(page, status=403)
     first.stop()
@@ -415,7 +438,9 @@ def main():
         second = start_node()
         second.configure(connection, admin)
         verify_failover(first, second, pipeline)
-        verify_access(first, admin, operator, connection)
+        if pipeline:
+            pipeline.verify_schema_review(first)
+        verify_access(first, admin, operator, connection, pipeline)
 
 
 if __name__ == "__main__":
