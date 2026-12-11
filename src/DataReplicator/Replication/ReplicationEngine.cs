@@ -10,7 +10,7 @@ public sealed partial class ReplicationEngine(
     {
         var source = await Source(endpoint).InspectAsync(token);
         CheckSource(source);
-        return source.Tables.Where(table => table.CaptureInstance != SqlServerSource.MarkerCapture).ToArray();
+        return source.Tables.Where(table => table.CaptureInstance != SqlServerSource.LegacyMarkerCapture).ToArray();
     }
 
     public async Task<string> TestTargetAsync(string endpoint, CancellationToken token)
@@ -74,6 +74,15 @@ public sealed partial class ReplicationEngine(
                 {
                     await InitializeAsync(pipeline, source, target, state, run, token);
                     return true;
+                }
+
+                if (state.Checkpoint is null && state.ReinitializeReason is null && pipeline.Distributor is { } distributor)
+                {
+                    await using var db = await connections.Distributor(distributor).OpenConnectionAsync(token);
+                    var store = new PostgresDistributor(db, pipeline);
+                    await store.EnsureAsync(token);
+                    if ((await store.ReadAsync(token))?.Snapshot is not null)
+                        throw new ReinitializationRequiredException("A registered subscriber has no destination checkpoint. Verify target metadata and restore history before initializing.");
                 }
 
                 if (state.ReinitializeReason is not null || state.Checkpoint is null)
@@ -153,60 +162,16 @@ public sealed partial class ReplicationEngine(
         var schema = await source.InspectAsync(token);
         var bound = await BindSchemaAsync(definition, schema, target, null, token);
         await using var transaction = await target.BeginWriteAsync(token);
-        foreach (var table in bound.Tables)
-        {
-            await target.CreateStageAsync(table, transaction, token);
-        }
-
-        var counts = new long[bound.Tables.Length];
-        Position checkpoint;
+        long[] counts;
+        SnapshotBoundary boundary;
         await using (var fence = await source.StartFenceAsync(bound, token))
         {
-            checkpoint = await source.WaitForMarkerAsync(fence.Marker, token);
-            foreach (var table in bound.Tables)
-            {
-                await using var select = source.SnapshotQuery(fence, table);
-                counts[table.Index] = await target.CopyAsync(select, table, rows => run.SetCopied(table, rows), token);
-            }
+            (counts, boundary) = await StageAsync(bound, source, target, transaction, fence, null, run, token);
         }
+        var checkpoint = boundary.Upper;
 
-        foreach (var table in bound.Tables)
-        {
-            await target.KeyStageAsync(table, transaction, token);
-        }
-
-        run.SetPhase(PipelinePhase.CatchingUp, "Applying CDC to staging through a fixed capture head.");
-        var head = await source.HeadAsync(token);
-        do
-        {
-            var window = await source.ReadWindowAsync(bound, checkpoint, head.Lsn, token);
-            run.SetWindow(bound, window);
-            foreach (var changes in window.Transactions)
-            {
-                await target.ApplyAsync(bound, changes, transaction, staging: true, token);
-                foreach (var change in changes.Changes)
-                {
-                    counts[change.TableIndex] += change.Operation switch
-                    {
-                        ChangeOperation.Insert => 1,
-                        ChangeOperation.Delete => -1,
-                        _ => 0
-                    };
-                }
-            }
-
-            checkpoint = window.Through;
-        } while (checkpoint.Lsn < head.Lsn);
-
-        foreach (var table in bound.Tables)
-        {
-            if (await target.CountAsync(table.StageSql, transaction, token) != counts[table.Index])
-            {
-                throw new ReplicationException($"Staging row counts did not reconcile for {table.Mapping.TargetName}.");
-            }
-        }
-
-        if (previous.Signature == bound.Signature && previous.Checkpoint?.Lsn > checkpoint.Lsn)
+        if ((previous.Signature == bound.Signature || previous.Signature == bound.LegacySignature)
+            && previous.Checkpoint?.Lsn > checkpoint.Lsn)
         {
             throw new ReplicationException("The snapshot is older than the destination checkpoint. Verify source restore history.");
         }
@@ -225,10 +190,10 @@ public sealed partial class ReplicationEngine(
             await using var db = await connections.Distributor(distributor).OpenConnectionAsync(token);
             await CheckSeparateAsync(db, target.Connection, token);
             var store = new PostgresDistributor(db, definition);
-            var selected = definition.Tables.Select(t => t.CaptureInstance).Append(SqlServerSource.MarkerCapture).ToHashSet();
+            var selected = definition.Tables.Select(t => t.CaptureInstance).ToHashSet();
             var projection = schema with { Tables = schema.Tables.Where(t => selected.Contains(t.CaptureInstance)).ToArray() };
             using var sql = connections.Source(definition.Source);
-            await store.RegisterAsync(projection, sql.Database, checkpoint, token);
+            await store.RegisterAsync(projection, sql.Database, checkpoint, token, boundary);
             await transaction.CommitAsync(token);
             await store.AcknowledgeAsync(checkpoint, token);
         }
@@ -239,36 +204,82 @@ public sealed partial class ReplicationEngine(
         run.SetState(await target.ReadStateAsync(null, forUpdate: false, token));
     }
 
+    // A consistent source snapshot can already include some changes above
+    // the asynchronous CDC low point. Converge a private keyed copy to the
+    // verified upper point. Live writes retain their strict row-count checks.
+    private static async Task<(long[] Counts, SnapshotBoundary Range)> StageAsync(
+        BoundPipeline bound, SqlServerSource source, PostgresTarget target, NpgsqlTransaction transaction,
+        SqlServerSource.SourceFence fence, Position? validationHead, PipelineRun run, CancellationToken token)
+    {
+        var counts = new long[bound.Tables.Length];
+        foreach (var table in bound.Tables)
+        {
+            await target.CreateStageAsync(table, transaction, token);
+            await using var select = source.SnapshotQuery(fence, table);
+            counts[table.Index] = await target.CopyAsync(select, table, rows =>
+            {
+                if (validationHead is null) run.SetCopied(table, rows);
+            }, token);
+            await target.KeyStageAsync(table, transaction, token);
+        }
+        if (validationHead is null)
+            run.SetPhase(PipelinePhase.CatchingUp, "Reconciling the source snapshot with the CDC timeline.");
+        var upper = validationHead ?? await source.WaitForUpperAsync(fence, token);
+        var through = fence.Lower;
+        while (through.Lsn < upper.Lsn)
+        {
+            var window = await source.ReadWindowAsync(bound, through, upper.Lsn, token);
+            if (window.Head.Lsn < upper.Lsn || window.Through.Lsn <= through.Lsn || window.Through.Lsn > upper.Lsn)
+                throw new ReplicationException("CDC no longer covers the snapshot boundary. The staged copy was discarded.");
+            if (validationHead is null) run.SetWindow(bound, window, showPending: false);
+            foreach (var changes in window.Transactions)
+                await target.ReconcileStageAsync(bound, changes, counts, transaction, token);
+            through = window.Through;
+        }
+        if (through != upper)
+            throw new ReplicationException("The CDC endpoint changed during snapshot reconciliation.");
+        foreach (var table in bound.Tables)
+        {
+            if (await target.CountAsync(table.StageSql, transaction, token) != counts[table.Index])
+                throw new ReplicationException($"Staging row counts did not reconcile for {table.Mapping.TargetName}.");
+        }
+        return (counts, new SnapshotBoundary(fence.Lower, upper, fence.AnchorTime));
+    }
+
     private async Task ValidateAsync(BoundPipeline bound, SqlServerSource source, PostgresTarget target,
         Position checkpoint, PipelineRun run, CancellationToken token)
     {
         run.SetPhase(PipelinePhase.Validating, "Aligning both databases at a validation marker.");
         await using var fence = await source.StartFenceAsync(bound, token);
-        var marker = await source.WaitForMarkerAsync(fence.Marker, token);
+        var marker = await source.WaitForUpperAsync(fence, token);
         if (marker.Lsn < checkpoint.Lsn)
             throw new ReinitializationRequiredException("Validation marker precedes the target checkpoint.");
         if (bound.Definition.Distributor is not null)
         {
             await AlignSubscriberAsync(bound, target, checkpoint, marker, run, token);
+            await using var db = await connections.Distributor(bound.Definition.Distributor).OpenConnectionAsync(token);
+            var store = new PostgresDistributor(db, bound.Definition);
+            await store.EnsureAsync(token);
+            await store.RecordMarkerAsync("validation", new SnapshotBoundary(fence.Lower, marker, fence.AnchorTime), token);
         }
         else
         {
-            do
+            while (checkpoint.Lsn < marker.Lsn)
             {
                 var window = await source.ReadWindowAsync(bound, checkpoint, marker.Lsn, token);
+                if (window.Head.Lsn < marker.Lsn || window.Through.Lsn <= checkpoint.Lsn)
+                    throw new ReplicationException("CDC no longer covers the validation endpoint.");
                 run.SetWindow(bound, window);
                 checkpoint = await ApplyLiveAsync(bound, target, window, checkpoint, run, stopForAction: false, token);
-            } while (checkpoint.Lsn < marker.Lsn);
+            }
         }
 
         await using var transaction = await target.BeginValidationAsync(token);
+        await StageAsync(bound, source, target, transaction, fence, marker, run, token);
         var validations = new List<TableValidation>();
         foreach (var table in bound.Tables)
         {
             run.SetPhase(PipelinePhase.Validating, $"Comparing mapped rows for {table.Mapping.TargetName}.");
-            await target.CreateStageAsync(table, transaction, token);
-            await using var select = source.SnapshotQuery(fence, table);
-            await target.CopyAsync(select, table, _ => { }, token);
             validations.Add(await target.ValidateAsync(table, transaction, token));
         }
 
@@ -309,12 +320,7 @@ public sealed partial class ReplicationEngine(
         try
         {
             var bound = await BindAsync(pipeline, source, target, null, token);
-            if (bound.Signature != signature)
-            {
-                throw new ReinitializationRequiredException("The source, capture instance, mappings, or destination schema changed.");
-            }
-
-            return bound;
+            return bound.RequireSignature(signature);
         }
         catch (ReplicationException exception) when (exception is not ReinitializationRequiredException)
         {
@@ -384,14 +390,19 @@ public sealed partial class ReplicationEngine(
         var foreignKeys = await target.ReadForeignKeysAsync(tables, transaction, token);
         var insertOrder = InsertionOrder(tables, foreignKeys);
         var sourceSignature = SqlServerSource.Signature(sourceSchema, pipeline);
-        var signature = BoundPipeline.Fingerprint(new
+        string Binding(string sourceSignature)
         {
-            pipeline.Source, pipeline.Target, pipeline.Tables, sourceSignature,
-            Targets = tables.Select(table => table.Target).ToArray(), foreignKeys
-        });
-        if (pipeline.Distributor is not null)
-            signature = BoundPipeline.Fingerprint(new { signature, pipeline.Distributor, pipeline.EffectiveStreamId });
-        return new BoundPipeline(pipeline, tables, insertOrder, sourceSignature, signature);
+            var signature = BoundPipeline.Fingerprint(new
+            {
+                pipeline.Source, pipeline.Target, pipeline.Tables, sourceSignature,
+                Targets = tables.Select(table => table.Target).ToArray(), foreignKeys
+            });
+            return pipeline.Distributor is null ? signature
+                : BoundPipeline.Fingerprint(new { signature, pipeline.Distributor, pipeline.EffectiveStreamId });
+        }
+        var legacy = sourceSchema.Tables.Any(t => t.CaptureInstance == SqlServerSource.LegacyMarkerCapture)
+            ? Binding(SqlServerSource.Signature(sourceSchema, pipeline, legacy: true)) : null;
+        return new BoundPipeline(pipeline, tables, insertOrder, sourceSignature, Binding(sourceSignature), legacy);
     }
 
     internal static BoundTable[] InsertionOrder(BoundTable[] tables, TargetForeignKey[] foreignKeys)
@@ -429,14 +440,7 @@ public sealed partial class ReplicationEngine(
     {
         if (!schema.SnapshotEnabled)
         {
-            throw new ReplicationException("Enable ALLOW_SNAPSHOT_ISOLATION on the SQL Server database.");
-        }
-
-        if (!schema.Tables.Any(table => table.CaptureInstance == SqlServerSource.MarkerCapture
-            && table.Schema == "dbo" && table.Name == "DataReplicatorMarker"
-            && table.Columns.Any(column => column.Name == "Token" && column.Type == "uniqueidentifier")))
-        {
-            throw new ReplicationException("Install the DataReplicator marker table and its CDC capture instance on SQL Server.");
+            throw new ReplicationException("This source must already support ALLOW_SNAPSHOT_ISOLATION. No source settings were changed.");
         }
     }
 

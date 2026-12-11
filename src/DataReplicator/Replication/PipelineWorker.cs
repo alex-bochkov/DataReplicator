@@ -63,12 +63,44 @@ internal sealed class PipelineRun(PipelineDefinition definition)
         }
     }
 
-    public void CompleteAction() => Update(current => current with { PendingAction = null });
+    // Only the apply worker calls BeginAction, SetState and CompleteAction.
+    // A failed connection attempt must not reuse the last poll's paused flag.
+    private PipelineState? observedState;
+
+    public PipelineAction? BeginAction()
+    {
+        lock (gate)
+        {
+            observedState = null;
+            if (actions.Reader.TryRead(out var queued)) return queued;
+            if (view.PendingAction is not (PipelineAction.Pause or PipelineAction.Resume)) return null;
+            view = view with { ActionError = null };
+            return view.PendingAction;
+        }
+    }
+
+    public void CompleteAction() => Update(current =>
+    {
+        if (current.PendingAction is PipelineAction.Pause or PipelineAction.Resume)
+        {
+            var pause = current.PendingAction == PipelineAction.Pause;
+            var rejected = !pause && observedState?.ReinitializeReason is not null;
+            if (!rejected && observedState?.Paused != pause)
+            {
+                // Keep the request pending across backoff and retry before processing
+                // more data. Takeover also retries these two idempotent actions.
+                return current;
+            }
+        }
+        return current with { PendingAction = null };
+    });
+
     public void SetActionError(string error) => Update(current => current with { ActionError = error });
     public void SetPhase(PipelinePhase phase, string? detail) => Update(current => current with { Phase = phase, Detail = detail });
 
     public void SetState(PipelineState state)
     {
+        observedState = state;
         lastCheckpoint = state.Checkpoint;
         var phase = state.ReinitializeReason is not null ? PipelinePhase.ReinitializationRequired
             : state.Paused ? PipelinePhase.Paused
@@ -219,10 +251,16 @@ public sealed class PipelineWorker(
     public PipelineView View(PipelineDefinition definition)
     {
         if (!leader && control?.IsManaged == true && remote.TryGetValue(definition.Id, out var status)) return status;
+        var first = definition.Distributor is null ? null : catalog.All.FirstOrDefault(p =>
+            p.Distributor is not null && p.EffectiveStreamId == definition.EffectiveStreamId);
+        return LocalView(definition, first);
+    }
+
+    private PipelineView LocalView(PipelineDefinition definition, PipelineDefinition? first)
+    {
         var local = RunFor(definition).View;
         if (definition.Distributor is null) return local;
         local = local with { CapacityBytes = options.Value.DistributorLimitMiB * 1024L * 1024 };
-        var first = catalog.All.FirstOrDefault(p => p.Distributor is not null && p.EffectiveStreamId == definition.EffectiveStreamId);
         if (first is null || first.Id == definition.Id) return local;
         var capture = RunFor(first).View;
         return local with
@@ -313,17 +351,23 @@ public sealed class PipelineWorker(
                         if (leader)
                         {
                             await ClusterRuntime.HeartbeatAsync(session, poll.Token);
-                            foreach (var pipeline in catalog.All)
+                            var definitions = catalog.All;
+                            var publishers = definitions.Where(p => p.Distributor is not null)
+                                .DistinctBy(p => p.EffectiveStreamId).ToDictionary(p => p.EffectiveStreamId);
+                            var updates = definitions.Select(p =>
                             {
-                                var run = RunFor(pipeline);
-                                var done = dispatched.Contains(pipeline.Id) && !run.View.IsBusy;
-                                var command = await ClusterRuntime.PublishAsync(session, pipeline.Id, catalog.NodeId,
-                                    View(pipeline), done, poll.Token);
-                                if (done) dispatched.Remove(pipeline.Id);
-                                if (command is { } action)
+                                // Completion and dispatch eligibility must be decided from the same view.
+                                var view = LocalView(p, publishers.GetValueOrDefault(p.EffectiveStreamId));
+                                return new ClusterRuntime.Update(p.Id, view, dispatched.Contains(p.Id) && !view.IsBusy);
+                            }).ToArray();
+                            var claims = await ClusterRuntime.PublishBatchAsync(session, catalog.NodeId, updates, poll.Token);
+                            foreach (var update in updates)
+                            {
+                                if (update.Completed) dispatched.Remove(update.Pipeline);
+                                if (claims.TryGetValue(update.Pipeline, out var action))
                                 {
-                                    dispatched.Add(pipeline.Id);
-                                    if (!run.Queue(action)) run.SetActionError("The worker could not start the requested action.");
+                                    if (!dispatched.Add(update.Pipeline) || !runs[update.Pipeline].Queue(action))
+                                        throw new ReplicationException("Unable to dispatch a claimed action. Recovering scheduler ownership.");
                                 }
                             }
                         }
@@ -402,7 +446,7 @@ public sealed class PipelineWorker(
         {
             while (!token.IsCancellationRequested)
             {
-                PipelineAction? action = run.Actions.TryRead(out var queued) ? queued : null;
+                var action = run.BeginAction();
                 bool backlog;
                 try
                 {

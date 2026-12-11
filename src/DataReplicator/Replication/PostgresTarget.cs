@@ -299,6 +299,70 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         await command.ExecuteNonQueryAsync(token);
     }
 
+    // The source snapshot may already include some of the captured changes.
+    // Replace by key in private staging only. The strict live path below must
+    // still reject a missing row or a conflicting insert.
+    public async Task ReconcileStageAsync(BoundPipeline pipeline, CdcTransaction changes, long[] counts,
+        NpgsqlTransaction transaction, CancellationToken token)
+    {
+        var deltas = new long[pipeline.Tables.Length];
+        try
+        {
+            foreach (var chunk in changes.Changes.Chunk(WriteBatchSize))
+            {
+                await using var batch = new NpgsqlBatch(connection, transaction);
+                var operations = new List<(int Table, bool Insert)>(chunk.Length * 2);
+                foreach (var change in chunk)
+                {
+                    var table = pipeline.Tables[change.TableIndex];
+                    if (change.Operation is not (ChangeOperation.Insert or ChangeOperation.Delete or ChangeOperation.AfterUpdate)
+                        || (change.Operation == ChangeOperation.AfterUpdate) != (change.Before is not null)
+                        || change.Values.Length != table.Columns.Length
+                        || change.Before is not null && change.Before.Length != table.Columns.Length)
+                    {
+                        throw new ReplicationException($"Incomplete CDC images for {table.Mapping.TargetName}.");
+                    }
+
+                    void Remove(object?[] key)
+                    {
+                        var delete = new Change(table.Index, ChangeOperation.Delete, key, null);
+                        batch.BatchCommands.Add(WriteCommand(table, delete, staging: true));
+                        operations.Add((table.Index, false));
+                    }
+
+                    // On a primary-key change the snapshot can contain the old
+                    // row, the new one, both (after key reuse), or neither.
+                    if (change.Before is { } before && table.KeyIndexes.Any(i => !Equals(before[i], change.Values[i])))
+                        Remove(before);
+                    Remove(change.Values);
+                    if (change.Operation != ChangeOperation.Delete)
+                    {
+                        var insert = new Change(table.Index, ChangeOperation.Insert, change.Values, null);
+                        batch.BatchCommands.Add(WriteCommand(table, insert, staging: true));
+                        operations.Add((table.Index, true));
+                    }
+                }
+
+                await batch.ExecuteNonQueryAsync(token);
+                for (var i = 0; i < operations.Count; i++)
+                {
+                    var (index, insert) = operations[i];
+                    var affected = batch.BatchCommands[i].RecordsAffected;
+                    if (insert ? affected != 1 : affected is not (0 or 1))
+                        throw new ReplicationException($"Unexpected staging row count for {pipeline.Tables[index].Mapping.TargetName}.");
+                    deltas[index] += insert ? affected : -affected;
+                }
+            }
+
+            for (var i = 0; i < deltas.Length; i++)
+                counts[i] += deltas[i];
+        }
+        catch (Exception exception) when (exception is ReplicationException or NpgsqlException or TimeoutException)
+        {
+            throw new TransactionApplyException(changes.Position.Lsn, exception);
+        }
+    }
+
     public async Task ApplyAsync(BoundPipeline pipeline, CdcTransaction changes, NpgsqlTransaction transaction,
         bool staging, CancellationToken token)
     {

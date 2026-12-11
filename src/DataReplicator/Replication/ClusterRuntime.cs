@@ -1,6 +1,5 @@
 using System.Text.Json;
 using Npgsql;
-using NpgsqlTypes;
 
 namespace DataReplicator.Replication;
 
@@ -75,6 +74,8 @@ internal static class ClusterRuntime
     public static async Task<bool> QueueAsync(NpgsqlConnection db, Guid pipeline, PipelineAction action, Guid node, CancellationToken token)
     {
         await using var tx = await db.BeginTransactionAsync(token);
+        await using var durable = new NpgsqlCommand("SET LOCAL synchronous_commit = on", db, tx);
+        await durable.ExecuteNonQueryAsync(token);
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO data_replicator_control.runtime AS r (pipeline_id, action) VALUES ($1,$2)
             ON CONFLICT (pipeline_id) DO UPDATE SET action=excluded.action, interrupted=false
@@ -94,26 +95,56 @@ internal static class ClusterRuntime
         return true;
     }
 
+    internal readonly record struct Update(Guid Pipeline, PipelineView View, bool Completed);
+
     public static async Task<PipelineAction?> PublishAsync(NpgsqlConnection db, Guid pipeline, Guid node, PipelineView view,
         bool completed, CancellationToken token)
     {
-        await using var cmd = new NpgsqlCommand("""
+        var claimed = await PublishBatchAsync(db, node, [new Update(pipeline, view, completed)], token);
+        return claimed.TryGetValue(pipeline, out var action) ? action : null;
+    }
+
+    public static async Task<Dictionary<Guid, PipelineAction>> PublishBatchAsync(NpgsqlConnection db, Guid node,
+        IReadOnlyList<Update> updates, CancellationToken token)
+    {
+        var claimed = new Dictionary<Guid, PipelineAction>();
+        if (updates.Count == 0) return claimed;
+
+        // Npgsql sends this entire batch in one round trip and one implicit transaction.
+        // A completed command can only clear a dispatched request. The separate claim
+        // returns only rows transitioning from queued to dispatched in this transaction.
+        await using var batch = new NpgsqlBatch(db);
+        batch.BatchCommands.Add(new NpgsqlBatchCommand("SET LOCAL synchronous_commit = on"));
+        var publish = new NpgsqlBatchCommand("""
             INSERT INTO data_replicator_control.runtime AS r(pipeline_id, node_id, updated_at, status)
-            VALUES ($1,$2,clock_timestamp(),$3)
+            SELECT i.pipeline_id, $1, clock_timestamp(), i.status::jsonb
+            FROM unnest($2::uuid[], $3::text[]) AS i(pipeline_id,status)
             ON CONFLICT(pipeline_id) DO UPDATE SET node_id=excluded.node_id, updated_at=excluded.updated_at,
-                status=excluded.status, action=CASE WHEN $4 THEN NULL ELSE r.action END,
-                dispatched=CASE WHEN $4 THEN false ELSE r.dispatched OR (r.action IS NOT NULL AND $5) END
-            RETURNING action,dispatched
-            """, db);
-        cmd.Parameters.AddWithValue(pipeline);
-        cmd.Parameters.AddWithValue(node);
-        cmd.Parameters.AddWithValue(NpgsqlDbType.Jsonb, JsonSerializer.Serialize(view));
-        cmd.Parameters.AddWithValue(completed);
-        cmd.Parameters.AddWithValue(!view.IsBusy);
-        await using var row = await cmd.ExecuteReaderAsync(token);
-        if (await row.ReadAsync(token) && !row.IsDBNull(0) && row.GetBoolean(1) && !view.IsBusy)
-            return Enum.Parse<PipelineAction>(row.GetString(0));
-        return null;
+                status=excluded.status,
+                action=CASE WHEN r.dispatched AND r.pipeline_id=ANY($4) THEN NULL ELSE r.action END,
+                dispatched=r.dispatched AND NOT (r.pipeline_id=ANY($4))
+            WHERE r.dispatched AND r.pipeline_id=ANY($4)
+               OR r.node_id IS DISTINCT FROM excluded.node_id OR r.status IS DISTINCT FROM excluded.status
+               OR r.updated_at IS NULL OR r.updated_at < now() - interval '5 seconds'
+            """);
+        publish.Parameters.AddWithValue(node);
+        publish.Parameters.AddWithValue(updates.Select(u => u.Pipeline).ToArray());
+        publish.Parameters.AddWithValue(updates.Select(u => JsonSerializer.Serialize(u.View)).ToArray());
+        publish.Parameters.AddWithValue(updates.Where(u => u.Completed).Select(u => u.Pipeline).ToArray());
+        batch.BatchCommands.Add(publish);
+
+        var claim = new NpgsqlBatchCommand("""
+            UPDATE data_replicator_control.runtime SET dispatched=true
+            WHERE pipeline_id=ANY($1) AND action IS NOT NULL AND NOT dispatched
+            RETURNING pipeline_id,action
+            """);
+        claim.Parameters.AddWithValue(updates.Where(u => !u.Completed && !u.View.IsBusy).Select(u => u.Pipeline).ToArray());
+        batch.BatchCommands.Add(claim);
+
+        await using var rows = await batch.ExecuteReaderAsync(token);
+        while (await rows.ReadAsync(token))
+            claimed.Add(rows.GetGuid(0), Enum.Parse<PipelineAction>(rows.GetString(1)));
+        return claimed;
     }
 
     public static async Task<Dictionary<Guid, PipelineView>> ReadAsync(NpgsqlConnection db, CancellationToken token)

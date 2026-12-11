@@ -15,6 +15,8 @@ public sealed partial class ReplicationIntegrationTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var token = timeout.Token;
         var name = "dr_" + Guid.NewGuid().ToString("N");
+        var login = name + "_reader";
+        var password = "Demo!" + Guid.NewGuid().ToString("N") + "8z";
         var sqlAdmin = new SqlConnectionStringBuilder(Environment.GetEnvironmentVariable("DR_TEST_SQLSERVER"))
             { InitialCatalog = "master", Pooling = false };
         var pgAdmin = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("DR_TEST_POSTGRES"))
@@ -28,6 +30,7 @@ public sealed partial class ReplicationIntegrationTests
         await ExecuteAsync(sql, $"CREATE DATABASE {Identifiers.Sql(name)}", token);
         try
         {
+            await ExecuteAsync(sql, $"CREATE LOGIN {Identifiers.Sql(login)} WITH PASSWORD = '{password}'", token);
             await ExecuteAsync(sql, $"ALTER DATABASE {Identifiers.Sql(name)} SET ALLOW_SNAPSHOT_ISOLATION ON", token);
             foreach (var database in databases)
             {
@@ -35,15 +38,20 @@ public sealed partial class ReplicationIntegrationTests
             }
 
             var source = new SqlConnectionStringBuilder(sqlAdmin.ConnectionString) { InitialCatalog = name };
+            var reader = new SqlConnectionStringBuilder(source.ConnectionString)
+                { UserID = login, Password = password, IntegratedSecurity = false };
             string Postgres(string db) => new NpgsqlConnectionStringBuilder(pgAdmin.ConnectionString)
                 { Database = db }.ConnectionString;
-            await ExerciseSharedStreamAsync(source.ConnectionString, Postgres(databases[0]),
+            await ExerciseSharedStreamAsync(source.ConnectionString, login, reader.ConnectionString, Postgres(databases[0]),
                 Postgres(databases[1]), Postgres(databases[2]), token);
         }
         finally
         {
             await ExecuteAsync(sql, $"ALTER DATABASE {Identifiers.Sql(name)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", CancellationToken.None);
             await ExecuteAsync(sql, $"DROP DATABASE {Identifiers.Sql(name)}", CancellationToken.None);
+            await ExecuteAsync(sql,
+                $"IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'{login}') DROP LOGIN {Identifiers.Sql(login)}",
+                CancellationToken.None);
             foreach (var database in databases)
             {
                 await ExecuteAsync(pg, $"DROP DATABASE IF EXISTS {Identifiers.Pg(database)} WITH (FORCE)", CancellationToken.None);
@@ -52,7 +60,8 @@ public sealed partial class ReplicationIntegrationTests
     }
 
     private static async Task ExerciseSharedStreamAsync(
-        string sql, string distributor, string first, string second, CancellationToken token)
+        string sql, string login, string readerConnection, string distributor,
+        string first, string second, CancellationToken token)
     {
         await using var source = new SqlConnection(sql);
         await using var queue = new NpgsqlConnection(distributor);
@@ -61,8 +70,6 @@ public sealed partial class ReplicationIntegrationTests
         await source.OpenAsync(token);
         await queue.OpenAsync(token);
         await ExecuteAsync(source, "EXEC sys.sp_cdc_enable_db", token);
-        await ExecuteAsync(source, await File.ReadAllTextAsync(
-            Path.Combine(AppContext.BaseDirectory, "sql-server-marker.sql"), token), token);
         await ExecuteAsync(source, """
             CREATE TABLE dbo.Parent (Id int NOT NULL PRIMARY KEY, Label nvarchar(80) NULL);
             CREATE TABLE dbo.Child (Id int NOT NULL PRIMARY KEY, ParentId int NOT NULL REFERENCES dbo.Parent(Id));
@@ -72,6 +79,8 @@ public sealed partial class ReplicationIntegrationTests
                 @role_name=N'data_replicator_cdc_reader', @supports_net_changes=0;
             INSERT INTO dbo.Parent VALUES (1, N'initial');
             """, token);
+        await PrepareReadOnlyFixtureAsync(source, login, readerConnection, token);
+        await using var workload = new BackgroundWorkload(sql, token);
         foreach (var target in new[] { a, b })
         {
             await target.OpenAsync(token);
@@ -86,7 +95,7 @@ public sealed partial class ReplicationIntegrationTests
         {
             MarkerTimeoutSeconds = 90,
             RetentionHours = 0,
-            Sources = publish ? new() { ["sql"] = sql } : new(),
+            Sources = publish ? new() { ["sql"] = readerConnection } : new(),
             Distributors = new() { ["queue"] = distributor },
             Targets = subscribe ? new() { ["A"] = first, ["B"] = second } : new()
         });
@@ -111,6 +120,12 @@ public sealed partial class ReplicationIntegrationTests
         const string schema = "data_replicator_distributor";
         Assert.Equal(1L, await ScalarAsync(queue, $"SELECT count(*) FROM {schema}.streams", token));
         Assert.Equal(2L, await ScalarAsync(queue, $"SELECT count(*) FROM {schema}.consumers WHERE enabled", token));
+
+        Assert.Equal(2L, await ScalarAsync(queue, $"""
+            SELECT count(DISTINCT consumer_id) FROM {schema}.markers
+            WHERE stream_id = '{p.Id}' AND kind = 'snapshot'
+                AND consumer_id IN ('{p.Id}', '{q.Id}') AND upper_lsn > lower_lsn
+            """, token));
 
         var publish = Settings(true, false);
         using var publisherConnections = new DatabaseConnections(publish);
@@ -223,7 +238,7 @@ public sealed partial class ReplicationIntegrationTests
         Assert.Equal(PipelinePhase.Streaming, (await ApplyAsync(q)).Phase);
         Assert.Equal(1L, await ScalarAsync(b, joined, token));
 
-        // A new source marker must flow through the distributor for row validation.
+        // Validation must use a fresh interval recorded in the distributor only.
         using (var connections = new DatabaseConnections(both))
         {
             var engine = new ReplicationEngine(connections, both, NullLogger<ReplicationEngine>.Instance);
@@ -232,6 +247,11 @@ public sealed partial class ReplicationIntegrationTests
             var validated = await new PostgresTarget(a, p.Id).ReadStateAsync(null, false, token);
             Assert.True(validated.Validation.Count == 2, run.View.ActionError ?? run.View.Error);
             Assert.All(validated.Validation, result => Assert.True(result.Matches, result.Table));
+            Assert.Equal(1L, await ScalarAsync(queue, $"""
+                SELECT count(*) FROM {schema}.markers
+                WHERE stream_id = '{p.Id}' AND consumer_id = '{p.Id}' AND kind = 'validation'
+                    AND upper_lsn > lower_lsn AND upper_lsn = decode('{Convert.ToHexString(validated.Checkpoint!.Lsn.ToArray())}', 'hex')
+                """, token));
         }
 
         // Corruption must fail closed, even if a later valid commit is waiting.
@@ -255,5 +275,16 @@ public sealed partial class ReplicationIntegrationTests
         Assert.True(gap.Phase is PipelinePhase.Retrying or PipelinePhase.ReinitializationRequired);
         Assert.True(await LsnAsync(b, applied) < corrupt);
         Assert.Equal(0L, await ScalarAsync(b, "SELECT count(*) FROM parent WHERE id IN (3, 4)", token));
+        await VerifySchemaReviewAsync(source, queue, p, publisher, publishing, token);
+        await AssertNoSourceMarkersAsync(source, token);
+
+        // A previously acknowledged destination cannot silently revert to an
+        // uninitialized pipeline when its local checkpoint metadata disappears.
+        var priorAck = await LsnAsync(queue, acknowledged);
+        await ExecuteAsync(a, "DROP SCHEMA data_replicator CASCADE", token);
+        var missing = await ApplyAsync(p);
+        Assert.Equal(PipelinePhase.ReinitializationRequired, missing.Phase);
+        Assert.Equal(priorAck, await LsnAsync(queue, acknowledged));
+        Assert.Equal(1L, await ScalarAsync(a, joined, token));
     }
 }

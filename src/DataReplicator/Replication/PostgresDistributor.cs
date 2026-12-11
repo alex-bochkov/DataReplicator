@@ -6,8 +6,10 @@ using NpgsqlTypes;
 
 namespace DataReplicator.Replication;
 
+internal sealed record SnapshotBoundary(Position Lower, Position Upper, DateTimeOffset SourceAnchor);
+
 internal sealed record StreamState(SourceSchema Schema, Position Captured, Lsn Floor, long Bytes,
-    DateTime CapturedAt, string? Owner, Lsn? Snapshot, Lsn? Acknowledged, long Backlog);
+    DateTime CapturedAt, string? Owner, Lsn? Snapshot, Lsn? Acknowledged, long Backlog, string? PersistedSignature = null);
 
 internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinition pipeline)
 {
@@ -30,16 +32,17 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
     public async Task EnsureAsync(CancellationToken token)
     {
         await using var probe = Command("SELECT to_regclass('data_replicator_distributor.schema_version') IS NOT NULL");
-        if (await probe.ExecuteScalarAsync(token) is not true)
+        if (await probe.ExecuteScalarAsync(token) is true)
         {
-            await using var tx = await db.BeginTransactionAsync(token);
-            await using var migration = Command("SELECT pg_advisory_xact_lock(4452968787691197275); " + Migration.Value);
-            await migration.ExecuteNonQueryAsync(token);
-            await tx.CommitAsync(token);
+            await using var verify = Command("SELECT max(version) FROM data_replicator_distributor.schema_version");
+            var version = await verify.ExecuteScalarAsync(token);
+            if (version is 2) return;
+            if (version is not 1) throw new ReplicationException("The distributor schema version is unsupported.");
         }
-        await using var verify = Command("SELECT max(version) FROM data_replicator_distributor.schema_version");
-        if (await verify.ExecuteScalarAsync(token) is not 1)
-            throw new ReplicationException("The distributor schema version is unsupported.");
+        await using var tx = await db.BeginTransactionAsync(token);
+        await using var migration = Command("SELECT pg_advisory_xact_lock(4452968787691197275); " + Migration.Value);
+        await migration.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
     }
 
     // The lock and all writes use a single physical session and transaction. A
@@ -56,9 +59,9 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         return wait || result is true;
     }
 
-    private string Signature(SourceSchema schema) => BoundPipeline.Fingerprint(new
+    private string Signature(SourceSchema schema, bool legacy = false) => BoundPipeline.Fingerprint(new
     {
-        Source = SqlServerSource.Signature(schema, pipeline),
+        Source = SqlServerSource.Signature(schema, pipeline, legacy),
         Projection = pipeline.Tables.Select(t => new { t.CaptureInstance, Names = t.Columns.Select(c => c.Source) })
     });
 
@@ -82,17 +85,18 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         if (row.IsDBNull(0) || row.IsDBNull(2) || row.IsDBNull(4))
             throw new ReinitializationRequiredException("Incomplete distributor metadata. Restore the stream before continuing.");
         var schema = JsonSerializer.Deserialize<SourceSchema>(row.GetString(0))!;
-        if (Signature(schema) != row.GetString(1))
+        if (Signature(schema) != row.GetString(1) && Signature(schema, legacy: true) != row.GetString(1))
             throw new ReinitializationRequiredException("The distributor schema or ordered source projection changed.");
         Lsn At(int i) => new(row.GetFieldValue<byte[]>(i));
         return new StreamState(schema, new Position(At(2), row.IsDBNull(3) ? null : row.GetDateTime(3)),
             At(4), row.GetInt64(5), row.GetDateTime(6), row.IsDBNull(7) ? null : row.GetString(7),
-            row.IsDBNull(8) ? null : At(8), row.IsDBNull(9) ? null : At(9), row.GetInt64(10));
+            row.IsDBNull(8) ? null : At(8), row.IsDBNull(9) ? null : At(9), row.GetInt64(10), row.GetString(1));
     }
 
     // Register before publishing to the target. A crash can leave a conservative
     // retention pin. Only a committed target checkpoint may release it.
-    public async Task RegisterAsync(SourceSchema schema, string database, Position snapshot, CancellationToken token)
+    public async Task RegisterAsync(SourceSchema schema, string database, Position snapshot, CancellationToken token,
+        SnapshotBoundary? boundary = null)
     {
         await EnsureAsync(token);
         await using var tx = await db.BeginTransactionAsync(token);
@@ -120,7 +124,28 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         create.Parameters.AddWithValue("schema", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(schema));
         create.Parameters.AddWithValue("time", NpgsqlDbType.Timestamp, (object?)snapshot.SourceTime ?? DBNull.Value);
         await create.ExecuteNonQueryAsync(token);
+        if (boundary is not null)
+        {
+            if (boundary.Upper != snapshot)
+                throw new ReplicationException("The snapshot marker does not match the staged endpoint.");
+            await RecordMarkerAsync("snapshot", boundary, token);
+        }
         await tx.CommitAsync(token);
+    }
+
+    public async Task RecordMarkerAsync(string kind, SnapshotBoundary boundary, CancellationToken token)
+    {
+        await using var marker = Command("""
+            INSERT INTO data_replicator_distributor.markers
+            (marker_id,stream_id,consumer_id,kind,lower_lsn,upper_lsn,source_anchor)
+            VALUES (@marker,@id,@consumer,@kind,@lower,@upper,@anchor)
+            """);
+        marker.Parameters.AddWithValue("marker", Guid.NewGuid());
+        marker.Parameters.AddWithValue("kind", kind);
+        marker.Parameters.AddWithValue("lower", boundary.Lower.Lsn.ToArray());
+        marker.Parameters.AddWithValue("upper", boundary.Upper.Lsn.ToArray());
+        marker.Parameters.AddWithValue("anchor", boundary.SourceAnchor.UtcDateTime);
+        await marker.ExecuteNonQueryAsync(token);
     }
 
     public async Task AcknowledgeAsync(Position checkpoint, CancellationToken token)
@@ -243,7 +268,7 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         advance.Parameters.AddWithValue("bytes", total);
         advance.Parameters.AddWithValue("count", count);
         advance.Parameters.AddWithValue("previous", stream.Captured.Lsn.ToArray());
-        advance.Parameters.AddWithValue("signature", Signature(stream.Schema));
+        advance.Parameters.AddWithValue("signature", stream.PersistedSignature ?? Signature(stream.Schema));
         advance.Parameters.AddWithValue("time", NpgsqlDbType.Timestamp, (object?)window.Through.SourceTime ?? DBNull.Value);
         advance.Parameters.AddWithValue("node", Environment.MachineName);
         if (await advance.ExecuteNonQueryAsync(token) != 1)

@@ -11,10 +11,15 @@ A **pipeline** owns one destination. A **stream** owns the ordered capture of th
 
 ## Snapshot and publication
 
-1. Briefly fence the selected SQL Server tables, write a CDC marker and anchor a single snapshot. Release the source locks before copying.
-2. Load temporary PostgreSQL staging, apply intervening CDC through a fixed head, verify counts and recheck the binding. Stage and publish under one target transaction.
-3. Before the target transaction commits, register the stream and consumer in a separate durable distributor transaction. The first snapshot establishes the initial capture position. Joining consumers never push an existing publisher forward. A registration without a committed destination can pin cleanup until initialization is retried.
-4. Commit the destination data and checkpoint together. Acknowledge the position separately. A crash after commit is recovered by reading the target again.
+1. Read the lower CDC LSN on the source primary, then anchor a single SQL Server SNAPSHOT transaction by reading a mapped table. Sample the source clock immediately after the first read. The lower LSN can lag behind transactions already visible in the snapshot.
+2. Copy into keyed PostgreSQL temporary tables. On a second source connection wait for the mapped CDC head to exceed the lower position and its source time to exceed the anchor by more than 4 ms. This allows for SQL Server datetime rounding. Use the LSN to bound replay. The source clock must be stable. A stalled capture process, detected clock regression or offset change, missing overlap or schema mismatch fails the operation. On a quiet database, the wait can depend on CDC idle scan entries.
+3. Reconcile all mapped changes in (lower, upper] in order. Staging tolerates an already applied insert or delete and replaces update images by key, removing the previous key when it changes. The temporary tables now represent state at the upper LSN. Verify row counts and recheck the binding. Normal subscriber replay retains strict affected-row checks.
+4. Before committing the target, register the stream and consumer and record the range in `data_replicator_distributor.markers` in one distributor transaction. The first snapshot establishes the initial capture position. Joining consumers never push an existing publisher forward. A registration without a committed destination can pin cleanup until initialization is retried.
+5. Commit destination data and checkpoint together. Acknowledge separately. For validation, first align the target to a new upper LSN, record the validation boundary, reconcile the comparison copy to the same LSN and compare all mapped rows. A marker alone proves neither publication nor successful validation. Inspect the target checkpoint and validation results.
+
+Upgrade all workers together. Stop old workers before starting this version. The distributor role needs to apply the additive v2 migration. The service leaves any legacy SQL Server objects untouched. Existing signatures are recognized using stored capture metadata when available. If a legacy binding cannot be verified, review the capture and plan a fresh snapshot. Check the CDC wait timeout in existing catalogs.
+
+See [Work with change data](https://learn.microsoft.com/sql/relational-databases/track-changes/work-with-change-data-sql-server) for SQL Server capture latency and time mapping.
 
 ## Steady state
 

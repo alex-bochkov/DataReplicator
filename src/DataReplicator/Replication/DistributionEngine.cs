@@ -46,8 +46,14 @@ public sealed partial class ReplicationEngine
         }
         catch (ReinitializationRequiredException)
         {
-            if (SqlServerSource.Signature(await source.InspectAsync(token), pipeline) != plan.SourceSignature
-                || !await store.TryRebaseAsync(state, token)) throw;
+            var live = await source.InspectAsync(token);
+            if (SqlServerSource.Signature(live, pipeline) != plan.SourceSignature
+                || !await store.TryRebaseAsync(state, token))
+            {
+                if (await SchemaReview.RecordAsync(db, connections, pipeline, state, live, token))
+                    await tx.CommitAsync(token);
+                throw;
+            }
             await tx.CommitAsync(token);
             return true;
         }
@@ -74,9 +80,7 @@ public sealed partial class ReplicationEngine
         var checkpoint = state.Checkpoint!;
         var stream = await CheckSubscriberAsync(store, checkpoint, token);
         run.SetStream(stream);
-        var bound = await BindSchemaAsync(definition, stream.Schema, target, null, token);
-        if (bound.Signature != state.Signature)
-            throw new ReinitializationRequiredException("The subscriber mapping or target schema changed.");
+        var bound = (await BindSchemaAsync(definition, stream.Schema, target, null, token)).RequireSignature(state.Signature);
 
         // A previous process may have committed to the target and died before
         // acknowledging. Repair the hint from the authoritative target, never vice versa.
@@ -93,7 +97,8 @@ public sealed partial class ReplicationEngine
         if (action == PipelineAction.Validate)
         {
             var source = Source(definition.Source);
-            await BindRunningAsync(definition, source, target, state.Signature, token);
+            if (SqlServerSource.Signature(await source.InspectAsync(token), definition) != bound.SourceSignature)
+                throw new ReinitializationRequiredException("The source schema changed before validation.");
             await db.CloseAsync();
             await ValidateAsync(bound, source, target, checkpoint, run, token);
             return true;
@@ -112,8 +117,8 @@ public sealed partial class ReplicationEngine
     private async Task AlignSubscriberAsync(BoundPipeline bound, PostgresTarget target, Position checkpoint,
         Position marker, PipelineRun run, CancellationToken token)
     {
-        // Validation reads a source snapshot anchored at the marker. Never read
-        // beyond it into the target, even if the publisher has overtaken it.
+        // Stop exactly at the upper boundary of the reconciled snapshot,
+        // even if the publisher has already overtaken it.
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.Value.MarkerTimeoutSeconds));
         var definition = bound.Definition;

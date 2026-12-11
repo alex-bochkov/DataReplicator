@@ -5,21 +5,14 @@ namespace DataReplicator.Replication;
 
 internal sealed class SqlServerSource(DatabaseConnections connections, string endpoint, ReplicationOptions settings)
 {
-    public const string MarkerCapture = "dbo_DataReplicatorMarker";
-    private const string MarkerTable = "[dbo].[DataReplicatorMarker]";
+    // Reserved solely for recognizing signatures from pre-upgrade catalogs.
+    internal const string LegacyMarkerCapture = "dbo_DataReplicatorMarker";
     private readonly long windowBytes = settings.WindowMiB * 1024L * 1024;
 
     public async Task<SourceSchema> InspectAsync(CancellationToken token)
     {
         await using var connection = await OpenAsync(token);
         return await InspectAsync(connection, null, token);
-    }
-
-    public async Task<Position> HeadAsync(CancellationToken token)
-    {
-        await using var connection = await OpenAsync(token);
-        var (head, _) = await ReadHeadAsync(connection, null, token);
-        return head;
     }
 
     public Task<CdcWindow> ReadWindowAsync(BoundPipeline pipeline, Position after, Lsn? limit, CancellationToken token)
@@ -110,121 +103,83 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         }
     }
 
+    // CDC is asynchronous. Sample a *lower* bound before the snapshot starts.
+    // Neither the current CDC head nor a timestamp in another database identifies
+    // the snapshot. Reconcile the overlap through a verified later source commit.
     public async Task<SourceFence> StartFenceAsync(BoundPipeline pipeline, CancellationToken token)
     {
-        var marker = Guid.NewGuid();
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        // Connect before taking any locks so connection establishment cannot prolong the write pause.
-        await using var lockConnection = await OpenAsync(token);
-        await using var markerConnection = await OpenAsync(token);
-        var snapshotConnection = await OpenAsync(token);
-        var markerWritten = false;
+        var connection = await OpenAsync(token);
         try
         {
-            deadline.CancelAfter(TimeSpan.FromSeconds(12));
-            var barrierToken = deadline.Token;
-            await using var barrier = (SqlTransaction)await lockConnection.BeginTransactionAsync(IsolationLevel.ReadCommitted, barrierToken);
-            await using (var limits = Command(lockConnection, barrier, """
-                SET XACT_ABORT ON;
-                SET DEADLOCK_PRIORITY LOW;
-                SET LOCK_TIMEOUT 5000;
-                """))
-            {
-                await limits.ExecuteNonQueryAsync(barrierToken);
-            }
+            var (lower, _) = await ReadHeadAsync(connection, null, token);
+            if (lower.Lsn.IsZero || lower.SourceTime is null)
+                throw new ReplicationException("The source has no usable CDC high watermark. Check capture progress and retry.");
 
-            foreach (var table in pipeline.Tables.OrderBy(table => table.Source.SourceId))
+            var snapshot = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Snapshot, token);
+            await using (var anchor = Command(connection, snapshot,
+                $"SELECT TOP (1) 1 FROM {pipeline.Tables[0].Source.NameSql}"))
             {
-                await using var acquire = Command(lockConnection, barrier,
-                    $"SELECT TOP (1) 1 FROM {table.Source.NameSql} WITH (TABLOCKX, HOLDLOCK)");
-                await acquire.ExecuteScalarAsync(barrierToken);
+                await anchor.ExecuteScalarAsync(token);
             }
-
-            await using (var write = Command(markerConnection, null, $"INSERT INTO {MarkerTable} ([Token]) VALUES (@token)"))
-            {
-                write.Parameters.Add("@token", SqlDbType.UniqueIdentifier).Value = marker;
-                // A canceled write may already have committed.
-                markerWritten = true;
-                await write.ExecuteNonQueryAsync(barrierToken);
-            }
-
-            var snapshot = (SqlTransaction)await snapshotConnection.BeginTransactionAsync(IsolationLevel.Snapshot, barrierToken);
-            await using (var anchor = Command(snapshotConnection, snapshot,
-                $"SELECT [Token] FROM {MarkerTable} WHERE [Token] = @token"))
-            {
-                anchor.Parameters.Add("@token", SqlDbType.UniqueIdentifier).Value = marker;
-                if (await anchor.ExecuteScalarAsync(barrierToken) is not Guid found || found != marker)
-                {
-                    throw new ReplicationException("SQL Server could not anchor the snapshot to the committed marker.");
-                }
-            }
-
-            await barrier.CommitAsync(barrierToken);
-            return new SourceFence(this, snapshotConnection, snapshot, marker);
+            await using var clock = Command(connection, snapshot, "SELECT SYSDATETIMEOFFSET()");
+            var anchored = (DateTimeOffset)(await clock.ExecuteScalarAsync(token))!;
+            if (lower.SourceTime > anchored.DateTime.AddMilliseconds(4))
+                throw new ReplicationException("The source clock is behind the CDC timeline. Retry after the clock stabilizes.");
+            var schema = await InspectAsync(connection, snapshot, token);
+            if (Signature(schema, pipeline.Definition) != pipeline.SourceSignature)
+                throw new ReinitializationRequiredException("Source identity or CDC metadata changed before the snapshot.");
+            return new SourceFence(connection, snapshot, lower, anchored);
         }
         catch
         {
-            await snapshotConnection.DisposeAsync();
-            if (markerWritten)
-            {
-                await RemoveMarkerAsync(marker);
-            }
-
-            if (deadline.IsCancellationRequested && !token.IsCancellationRequested)
-            {
-                throw new ReplicationException("The source write barrier timed out. Retry when the selected tables are less busy.");
-            }
-
+            await connection.DisposeAsync();
             throw;
         }
     }
 
-    public async Task<Position> WaitForMarkerAsync(Guid marker, CancellationToken token)
+    public async Task<Position> WaitForUpperAsync(SourceFence fence, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(settings.MarkerTimeoutSeconds));
-        var markerToken = deadline.Token;
         try
         {
-            await using var connection = await OpenAsync(markerToken);
+            await using var connection = await OpenAsync(deadline.Token);
             while (true)
             {
-                await using var command = Command(connection, null, $"""
-                    SELECT ct.[__$start_lsn], time_map.tran_end_time
-                    FROM {Identifiers.Sql("cdc", MarkerCapture + "_CT")} AS ct
-                    JOIN cdc.lsn_time_mapping AS time_map ON time_map.start_lsn = ct.[__$start_lsn]
-                    WHERE ct.[Token] = @token AND ct.[__$operation] = 2
+                // The SQL Server time mapping includes idle scan entries. Require
+                // progress past the anchor, including its entire datetime tick.
+                await using var command = Command(connection, null, """
+                    DECLARE @head binary(10) = sys.fn_cdc_get_max_lsn();
+                    SELECT @head, sys.fn_cdc_map_lsn_to_time(@head), SYSDATETIMEOFFSET();
                     """);
-                command.Parameters.Add("@token", SqlDbType.UniqueIdentifier).Value = marker;
-                await using (var reader = await command.ExecuteReaderAsync(markerToken))
+                await using (var row = await command.ExecuteReaderAsync(deadline.Token))
                 {
-                    if (await reader.ReadAsync(markerToken))
-                    {
-                        var position = new Position(new Lsn(reader.GetFieldValue<byte[]>(0)), reader.GetDateTime(1));
-                        if (await reader.ReadAsync(markerToken))
-                        {
-                            throw new ReplicationException("The snapshot marker appeared more than once in CDC.");
-                        }
-
-                        return position;
-                    }
+                    await row.ReadAsync(deadline.Token);
+                    var head = row.IsDBNull(0) ? default : new Lsn(row.GetFieldValue<byte[]>(0));
+                    var time = row.IsDBNull(1) ? (DateTime?)null : row.GetDateTime(1);
+                    var now = row.GetFieldValue<DateTimeOffset>(2);
+                    if (head < fence.Lower.Lsn || now.Offset != fence.AnchorTime.Offset || now < fence.AnchorTime
+                        || time > now.DateTime.AddMilliseconds(4))
+                        throw new ReplicationException("CDC or the SQL Server clock moved unexpectedly. Retry the snapshot.");
+                    if (head > fence.Lower.Lsn && time > fence.AnchorTime.DateTime.AddMilliseconds(4))
+                        return new Position(head, time);
                 }
-
-                await Task.Delay(TimeSpan.FromMilliseconds(500), markerToken);
+                await Task.Delay(350, deadline.Token);
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            throw new ReplicationException("The marker did not reach CDC in time. Check the capture job and capture lag.");
+            throw new ReplicationException("CDC did not progress beyond the read-only snapshot. Check capture health and the CDC wait timeout, then retry.");
         }
     }
 
     public SqlCommand SnapshotQuery(SourceFence fence, BoundTable table) =>
         Command(fence.Connection, fence.Transaction, $"SELECT {table.SourceColumns} FROM {table.Source.NameSql}");
 
-    public static string Signature(SourceSchema schema, PipelineDefinition pipeline)
+    public static string Signature(SourceSchema schema, PipelineDefinition pipeline, bool legacy = false)
     {
-        var selected = pipeline.Tables.Select(mapping => mapping.CaptureInstance).Append(MarkerCapture).ToHashSet(StringComparer.Ordinal);
+        var selected = pipeline.Tables.Select(mapping => mapping.CaptureInstance).ToHashSet(StringComparer.Ordinal);
+        if (legacy) selected.Add(LegacyMarkerCapture);
         return BoundPipeline.Fingerprint(new
         {
             schema.DatabaseId,
@@ -288,7 +243,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         await using var reader = await command.ExecuteReaderAsync(token);
         if (!await reader.ReadAsync(token) || !reader.GetBoolean(0))
         {
-            throw new ReplicationException("Enable SQL Server CDC on the configured source database.");
+            throw new ReplicationException("This source must already have SQL Server CDC enabled.");
         }
 
         if (reader.IsDBNull(2) || reader.IsDBNull(3))
@@ -505,22 +460,6 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         return rows;
     }
 
-    private async Task RemoveMarkerAsync(Guid marker)
-    {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        try
-        {
-            await using var connection = await OpenAsync(deadline.Token);
-            await using var command = Command(connection, null, $"DELETE FROM {MarkerTable} WHERE [Token] = @token");
-            command.Parameters.Add("@token", SqlDbType.UniqueIdentifier).Value = marker;
-            await command.ExecuteNonQueryAsync(deadline.Token);
-        }
-        catch (Exception exception) when (exception is SqlException or TimeoutException or OperationCanceledException)
-        {
-            // An abandoned token has no replication effect. The source setup documents how to purge old tokens.
-        }
-    }
-
     private SqlCommand Command(SqlConnection connection, SqlTransaction? transaction, string sql) =>
         new(sql, connection, transaction) { CommandTimeout = settings.CommandTimeoutSeconds };
 
@@ -531,27 +470,20 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
     }
 
     internal sealed class SourceFence(
-        SqlServerSource source, SqlConnection connection, SqlTransaction transaction, Guid marker) : IAsyncDisposable
+        SqlConnection connection, SqlTransaction transaction, Position lower, DateTimeOffset anchorTime) : IAsyncDisposable
     {
         public SqlConnection Connection { get; } = connection;
         public SqlTransaction Transaction { get; } = transaction;
-        public Guid Marker { get; } = marker;
+        public Position Lower { get; } = lower;
+        public DateTimeOffset AnchorTime { get; } = anchorTime;
 
         public async ValueTask DisposeAsync()
         {
-            try
-            {
-                await Transaction.DisposeAsync();
-                await Connection.DisposeAsync();
-            }
-            finally
-            {
-                await source.RemoveMarkerAsync(Marker);
-            }
+            try { await Transaction.DisposeAsync(); }
+            finally { await Connection.DisposeAsync(); }
         }
     }
 }
-
 
 // The capture worker needs only the SQL Server projection, even after a cold
 // restart with every target offline. Target identifiers never enter CDC queries.

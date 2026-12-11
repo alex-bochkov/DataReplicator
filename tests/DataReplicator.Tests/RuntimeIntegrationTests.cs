@@ -1,4 +1,6 @@
 using DataReplicator.Replication;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Npgsql;
 
 namespace DataReplicator.Tests;
@@ -33,6 +35,9 @@ public sealed class RuntimeIntegrationTests
             Assert.True(await ClusterRuntime.QueueAsync(standby, pipeline, PipelineAction.Initialize, node, token));
             Assert.False(await ClusterRuntime.QueueAsync(db, pipeline, PipelineAction.Resume, node, token));
             Assert.Equal(PipelineAction.Initialize, await ClusterRuntime.PublishAsync(db, pipeline, node, view, false, token));
+            // Another idle status sample before the previous completion is recorded
+            // must not dispatch the same destructive snapshot again.
+            Assert.Null(await ClusterRuntime.PublishAsync(db, pipeline, node, view, false, token));
             Assert.True(await ClusterRuntime.QueueAsync(standby, other, PipelineAction.Pause, node, token));
             Assert.Equal(PipelineAction.Pause, await ClusterRuntime.PublishAsync(db, other, node, view, false, token));
             Assert.Equal("0x1", (await ClusterRuntime.ReadAsync(standby, token))[pipeline].Checkpoint);
@@ -45,7 +50,83 @@ public sealed class RuntimeIntegrationTests
             Assert.Equal(PipelineAction.Pause, await ClusterRuntime.PublishAsync(standby, other, node, view, false, token));
             Assert.Null(await ClusterRuntime.PublishAsync(standby, other, node, view, true, token));
             Assert.True(await ClusterRuntime.QueueAsync(standby, other, PipelineAction.Resume, node, token));
+
+            // Bulk dispatch must preserve individual completion, busy and claim states.
+            var fleet = Enumerable.Range(0, 512).Select(_ =>
+                new ClusterRuntime.Update(Guid.NewGuid(), view, false)).ToList();
+            var validating = fleet[10].Pipeline;
+            Assert.True(await ClusterRuntime.QueueAsync(standby, validating, PipelineAction.Validate, node, token));
+            fleet.Add(new(other, view with { PendingAction = PipelineAction.Pause }, false));
+            var claims = await ClusterRuntime.PublishBatchAsync(standby, node, fleet, token);
+            Assert.Equal(PipelineAction.Validate, Assert.Single(claims).Value);
+            Assert.Equal(514, (await ClusterRuntime.ReadAsync(standby, token)).Count);
+            fleet[10] = new(validating, view, true);
+            fleet[^1] = new(other, view, false);
+            claims = await ClusterRuntime.PublishBatchAsync(standby, node, fleet, token);
+            Assert.Equal(PipelineAction.Resume, Assert.Single(claims).Value);
+            Assert.Empty(await ClusterRuntime.PublishBatchAsync(standby, node, fleet, token));
+            Assert.True(await ClusterRuntime.QueueAsync(standby, validating, PipelineAction.Initialize, node, token));
+            // Even a stale completion must leave a new undispatched request intact.
+            Assert.Empty(await ClusterRuntime.PublishBatchAsync(standby, node, fleet, token));
+            fleet[10] = new(validating, view, false);
+            claims = await ClusterRuntime.PublishBatchAsync(standby, node, fleet, token);
+            Assert.Equal(PipelineAction.Initialize, Assert.Single(claims).Value);
         });
+
+    [Fact(Skip = "Requires disposable PostgreSQL", SkipUnless = nameof(Configured))]
+    public Task PauseStaysPendingWhileTargetIsLockedThenRetriesBeforeStreaming() =>
+        WithDatabase(async (db, connectionString, token) =>
+        {
+            var definition = new PipelineDefinition(Guid.NewGuid(), "pause", "source", "target", []);
+            var options = Options.Create(new ReplicationOptions { Targets = new() { ["target"] = connectionString } });
+            using var connections = new DatabaseConnections(options);
+            var engine = new ReplicationEngine(connections, options, NullLogger<ReplicationEngine>.Instance);
+            var target = new PostgresTarget(db, definition.Id);
+            await target.EnsureStateAsync(token);
+            Assert.True(await target.TryLockAsync(token));
+            var run = new PipelineRun(definition);
+            Assert.True(run.Queue(PipelineAction.Pause));
+            await engine.RunAsync(definition, run, run.BeginAction(), token);
+            run.CompleteAction();
+            Assert.Equal(PipelineAction.Pause, run.View.PendingAction);
+            Assert.False(run.Queue(PipelineAction.Initialize));
+            Assert.False((await target.ReadStateAsync(null, false, token)).Paused);
+
+            await target.UnlockAsync();
+            Assert.False(run.HasPending); // No new action was submitted.
+            var retry = run.BeginAction();
+            Assert.Equal(PipelineAction.Pause, retry);
+            await engine.RunAsync(definition, run, retry, token);
+            run.CompleteAction();
+            Assert.Null(run.View.PendingAction);
+            Assert.Null(run.View.ActionError);
+            Assert.True((await target.ReadStateAsync(null, false, token)).Paused);
+            Assert.Null(run.BeginAction());
+        });
+
+    [Fact]
+    public void RetryRequiresFreshTargetStateAndStopsForRejectedResume()
+    {
+        var run = new PipelineRun(new PipelineDefinition(Guid.NewGuid(), "resume", "source", "target", []));
+        var prior = new PipelineState(null, null, false, null, null, null, null, null, []);
+        run.SetState(prior);
+        Assert.True(run.Queue(PipelineAction.Resume));
+        Assert.Equal(PipelineAction.Resume, run.BeginAction());
+        run.SetFailure(new TimeoutException(), false, true);
+        run.CompleteAction();
+        Assert.Equal(PipelineAction.Resume, run.View.PendingAction);
+        Assert.Equal(PipelineAction.Resume, run.BeginAction());
+        run.SetState(prior with { Paused = true, ReinitializeReason = "New snapshot required." });
+        run.SetActionError("Initialize before resuming.");
+        run.CompleteAction();
+        Assert.Null(run.View.PendingAction);
+        Assert.NotNull(run.View.ActionError);
+        Assert.True(run.Queue(PipelineAction.Initialize));
+        Assert.Equal(PipelineAction.Initialize, run.BeginAction());
+        run.SetFailure(new TimeoutException(), false, true);
+        run.CompleteAction();
+        Assert.Null(run.BeginAction());
+    }
 
     [Fact(Skip = "Requires disposable PostgreSQL", SkipUnless = nameof(Configured))]
     public Task CapacityRollbackReplayWatermarksAndAcknowledgementPins() =>
@@ -122,7 +203,7 @@ public sealed class RuntimeIntegrationTests
         Assert.True((normal with { Tables = [new TableProgress("target", Validation: new("target", 2, 2, 1, 1))] }).HasAlert);
     }
 
-    private static async Task WithDatabase(Func<NpgsqlConnection, string, CancellationToken, Task> test)
+    internal static async Task WithDatabase(Func<NpgsqlConnection, string, CancellationToken, Task> test)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var token = deadline.Token;

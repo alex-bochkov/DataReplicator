@@ -65,3 +65,32 @@ CREATE TABLE IF NOT EXISTS data_replicator_distributor.schema_version (
     version integer PRIMARY KEY
 );
 INSERT INTO data_replicator_distributor.schema_version(version) VALUES (1) ON CONFLICT DO NOTHING;
+
+-- A marker describes an observed overlap, never the authority for delivery.
+-- This table contains no source row values. A recorded boundary can precede
+-- target commit. Only the destination's committed state can confirm publication.
+CREATE TABLE IF NOT EXISTS data_replicator_distributor.markers (
+    marker_id uuid PRIMARY KEY,
+    stream_id uuid NOT NULL,
+    consumer_id uuid NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('snapshot', 'validation')),
+    lower_lsn bytea NOT NULL CHECK (octet_length(lower_lsn) = 10),
+    upper_lsn bytea NOT NULL CHECK (octet_length(upper_lsn) = 10 AND upper_lsn > lower_lsn),
+    source_anchor timestamptz NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY (stream_id, consumer_id)
+        REFERENCES data_replicator_distributor.consumers(stream_id, consumer_id)
+);
+CREATE INDEX IF NOT EXISTS ix_markers_consumer
+    ON data_replicator_distributor.markers(stream_id,consumer_id,recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS data_replicator_distributor.schema_reviews (
+    stream_id uuid NOT NULL REFERENCES data_replicator_distributor.streams(stream_id),
+    after_lsn bytea NOT NULL CHECK (octet_length(after_lsn)=10),
+    fingerprint text NOT NULL,
+    ddl_lsn bytea CHECK (octet_length(ddl_lsn)=10),
+    details jsonb NOT NULL,
+    observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(stream_id,after_lsn,fingerprint)
+);
+INSERT INTO data_replicator_distributor.schema_version(version) VALUES (2) ON CONFLICT DO NOTHING;

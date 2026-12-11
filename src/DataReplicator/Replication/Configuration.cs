@@ -18,7 +18,7 @@ public sealed record ReplicationOptions
     public Dictionary<string, string> Distributors { get; init; } = new();
     public int PollSeconds { get; init; } = 2;
     public int CommandTimeoutSeconds { get; init; } = 120;
-    public int MarkerTimeoutSeconds { get; init; } = 120;
+    public int MarkerTimeoutSeconds { get; init; } = 360;
     public int WindowTransactions { get; init; } = 64;
     public int WindowRows { get; init; } = 25000;
     public int WindowMiB { get; init; } = 64;
@@ -202,7 +202,7 @@ public sealed class PipelineCatalog
 
         foreach (var table in pipeline.Tables)
         {
-            if (!Identifiers.ValidSqlServer(table.CaptureInstance) || table.CaptureInstance == SqlServerSource.MarkerCapture
+            if (!Identifiers.ValidSqlServer(table.CaptureInstance) || table.CaptureInstance == SqlServerSource.LegacyMarkerCapture
                 || !Identifiers.ValidPostgres(table.TargetSchema) || !Identifiers.ValidPostgres(table.TargetTable)
                 || table.TargetSchema is PostgresTarget.MetadataSchema or "data_replicator_control" or "data_replicator_distributor"
                 || table.TargetSchema.StartsWith("pg_", StringComparison.Ordinal)

@@ -33,7 +33,7 @@ public sealed class PipelineModel(PipelineCatalog catalog, PipelineWorker worker
         RequestMessage = action switch
         {
             PipelineAction.Initialize or PipelineAction.Validate when !confirmed =>
-                "Confirm the source write barrier before starting the operation.",
+                "Confirm the snapshot or row comparison before starting the operation.",
             PipelineAction.Validate when Status.Checkpoint is null || Status.Paused
                 || Status.Phase == PipelinePhase.ReinitializationRequired =>
                 "Validation requires an initialized, running pipeline.",

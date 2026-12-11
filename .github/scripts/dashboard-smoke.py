@@ -52,7 +52,11 @@ class PipelineProbe:
         connection = os.environ["DR_TEST_SQLSERVER"]
         check(connection.startswith("Server=127.0.0.1,") and ";Database=master;" in connection,
               "Expected the CI SQL Server connection to the local disposable container")
-        self.source = connection.replace(";Database=master;", f";Database={name};", 1)
+        # The application never receives the fixture administrator's connection.
+        self.reader = name + "_reader"
+        self.password = "Read1!" + uuid.uuid4().hex
+        self.source = (f"{connection.split(';', 1)[0]};Database={name};User ID={self.reader};"
+                       f"Password={self.password};Encrypt=True;TrustServerCertificate=True")
 
     def sql(self, statement, master=False):
         # Pass the ephemeral login through the environment, never as a command argument.
@@ -71,17 +75,41 @@ class PipelineProbe:
             try:
                 self.sql(f"ALTER DATABASE [{self.name}] SET ALLOW_SNAPSHOT_ISOLATION ON", master=True)
                 self.sql("EXEC sys.sp_cdc_enable_db")
-                self.sql((PROJECT.parents[1] / "sql" / "sql-server-marker.sql").read_text())
-                self.sql("""
+                self.sql(f"CREATE LOGIN [{self.reader}] WITH PASSWORD = '{self.password}'", master=True)
+                self.sql(f"""
+                    CREATE ROLE [data_replicator_cdc_reader];
                     CREATE TABLE dbo.Items (Id int NOT NULL PRIMARY KEY, Label nvarchar(80) NULL);
                     EXEC sys.sp_cdc_enable_table @source_schema=N'dbo', @source_name=N'Items',
                         @role_name=N'data_replicator_cdc_reader', @supports_net_changes=0;
+                    CREATE TABLE dbo.Workload (Id bigint IDENTITY PRIMARY KEY);
+                    EXEC sys.sp_cdc_enable_table @source_schema=N'dbo', @source_name=N'Workload',
+                        @role_name=NULL, @supports_net_changes=0;
+                    CREATE USER [{self.reader}] FOR LOGIN [{self.reader}];
+                    ALTER ROLE [data_replicator_cdc_reader] ADD MEMBER [{self.reader}];
+                    GRANT SELECT ON OBJECT::dbo.Items TO [data_replicator_cdc_reader];
+                    GRANT SELECT ON OBJECT::cdc.dbo_Items_CT TO [data_replicator_cdc_reader];
+                    GRANT SELECT ON OBJECT::cdc.change_tables TO [data_replicator_cdc_reader];
+                    GRANT SELECT ON OBJECT::cdc.captured_columns TO [data_replicator_cdc_reader];
+                    GRANT SELECT ON OBJECT::cdc.ddl_history TO [data_replicator_cdc_reader];
+                    GRANT SELECT ON OBJECT::cdc.lsn_time_mapping TO [data_replicator_cdc_reader];
+                    DENY INSERT, UPDATE, DELETE, CREATE TABLE TO [{self.reader}];
+                    DENY ALTER ON SCHEMA::dbo TO [{self.reader}];
+                    DENY ALTER ON SCHEMA::cdc TO [{self.reader}];
                     INSERT INTO dbo.Items VALUES (1, N'snapshot');
+                """)
+                self.sql("""
+                    DECLARE @deadline datetime2 = DATEADD(second, 60, SYSDATETIME());
+                    WHILE NOT EXISTS (SELECT 1 FROM cdc.dbo_Items_CT WHERE Id=1)
+                    BEGIN
+                        IF SYSDATETIME() >= @deadline THROW 51001, 'CDC has not captured the fixture data.', 1;
+                        WAITFOR DELAY '00:00:00.250';
+                    END;
                 """)
                 yield self
             finally:
                 self.sql(f"ALTER DATABASE [{self.name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
-                         f"DROP DATABASE [{self.name}]", master=True)
+                         f"DROP DATABASE [{self.name}]; "
+                         f"IF SUSER_ID(N'{self.reader}') IS NOT NULL DROP LOGIN [{self.reader}]", master=True)
         finally:
             self.query(f"DROP DATABASE {self.target} WITH (FORCE)")
 
@@ -104,8 +132,26 @@ class PipelineProbe:
         check(link, "Pipeline link missing from the dashboard")
         result = node.post(link.group(1), {"action": "Initialize", "confirmed": "true"}, page)
         check("Action queued" in result, "Snapshot request was rejected")
-        self.verify("snapshot")
-        print("Verified SQL Server discovery, distributed pipeline registration and snapshot publication")
+        # Only the disposable fixture writer generates ordinary activity in a
+        # separate, unmapped table. This avoids waiting for idle CDC scans in CI.
+        last_write = 0
+
+        def published():
+            nonlocal last_write
+            if self.query("SELECT id, label FROM public.items ORDER BY id", self.target) == "1|snapshot":
+                return True
+            if time.monotonic() - last_write >= 2:
+                self.sql("SET NOCOUNT ON; INSERT INTO dbo.Workload DEFAULT VALUES;")
+                last_write = time.monotonic()
+            return False
+
+        wait_for(published, "Read-only snapshot did not publish", timeout=120)
+        self.sql("IF OBJECT_ID(N'dbo.DataReplicatorMarker', N'U') IS NOT NULL "
+                 "THROW 51002, 'Unexpected source marker table.', 1;")
+        wait_for(lambda: self.query("SELECT count(*) FROM data_replicator_distributor.markers "
+                                    "WHERE kind='snapshot' AND upper_lsn > lower_lsn", self.name) == "1",
+                 "The distributor must record one completed snapshot interval")
+        print("Verified SELECT-only SQL Server discovery, snapshot publication and PostgreSQL distributor marker")
 
     def update(self, label):
         self.sql(f"UPDATE dbo.Items SET Label=N'{label}' WHERE Id=1")
