@@ -9,6 +9,7 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.2" />
     <PackageReference Include="Npgsql" Version="10.0.4" />
+    <EmbeddedResource Include="../../sql/postgres-distributor.sql" LogicalName="postgres-distributor.sql" />
     <InternalsVisibleTo Include="DataReplicator.Tests" />
   </ItemGroup>
 </Project>

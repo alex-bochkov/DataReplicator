@@ -1,26 +1,24 @@
-# Windows deployment and high availability
+# Windows Server deployment
 
-## Standalone application
+The win-x64 package contains the .NET 10 runtime, Kestrel, the web dashboard and replication workers. IIS and a separate .NET installation are unnecessary. Use the whole ZIP, including the static web files.
 
-DataReplicator uses ASP.NET Core Kestrel, not IIS. The win-x64 GitHub Actions artifact is self-contained and includes the .NET runtime. No IIS installation or separate .NET runtime is required. The web dashboard and replication workers run in the same executable.
+## Install and configure a pilot
 
-For a server deployment, extract the artifact to a versioned directory such as C:\\Apps\\DataReplicator\\current. Set the service working directory to the application directory and keep the writable pipeline catalog in persistent storage. Supply endpoint credentials and Replication__OperatorPassword through a protected service environment or secret manager. Do not put credentials in appsettings.json.
+1. Download the `DataReplicator-win-x64` Actions artifact from a run where **both** build and database tests passed, or use the assets from a reviewed release. Keep the versioned ZIP and its matching `.sha256` file together. Compare the SHA-256 hash with the published value. A checksum alone does not identify the publisher.
+2. Extract the ZIP to a stable directory such as `C:\Program Files\DataReplicator`. Keep the directory writable only by administrators. The package contains `version.txt` with the build version and commit.
+3. From that directory, run `.\Install-Service.ps1` once in elevated Windows PowerShell or PowerShell 7. It registers the service under its own virtual account, `NT SERVICE\DataReplicator`, grants read and execute access to the package, sets automatic startup and one-minute recovery delays, then starts Kestrel. The service accepts its configuration in the browser. There are no required database or password arguments.
+4. Open [the local dashboard](http://127.0.0.1:5155/) on the server. Restrict local access during setup. In the first-run wizard, select an existing PostgreSQL database and choose **Create a new catalog**. The database account needs permission to create the control schema. The same database can host the distributor. Keep the administrator password separately from database backups. Use **Join an existing catalog** and that password for additional nodes. Keep the listener local unless an authenticated TLS endpoint is in place.
+5. On **Connections**, test and save the SQL Server source, PostgreSQL distributor and each PostgreSQL target separately. Use distinct distributor and target databases. A single host is possible for a small deployment. A failure of that host can affect both roles. For SQL Server Windows authentication, a domain-joined host normally presents its computer identity on the network. Verify the database permissions of that identity before use.
+6. Have a DBA enable CDC and snapshot isolation on the SQL Server source, run the included `sql-server-marker.sql`, grant source reader permissions and prepare the destination tables. Review mappings and retention settings in the dashboard before starting a snapshot. Publishing a snapshot replaces the rows in the mapped target tables.
 
-Example elevated PowerShell after extraction:
-```powershell
-New-Service -Name DataReplicator -BinaryPathName '"C:\Apps\DataReplicator\current\DataReplicator.exe" --contentRoot "C:\Apps\DataReplicator\current"' -DisplayName 'DataReplicator' -StartupType Automatic
-sc.exe failure DataReplicator reset= 86400 actions= restart/60000/restart/60000/restart/60000
-Start-Service DataReplicator
-```
+## Restart, upgrade and recover
 
-Run the service under a dedicated least-privilege identity. Restrict access to the dashboard, use HTTPS via a reverse proxy or Kestrel TLS configuration, and protect credentials and persistent state. The default listener is loopback only.
+Use Windows Services to stop and start DataReplicator. Keep the same service identity and profile across upgrades. The service stores node state and its DPAPI-protected key ring in the service profile under `%LOCALAPPDATA%\DataReplicator`. Join the catalog on a new host instead of copying that state. For a controlled upgrade, pause replication, verify CDC retention headroom, and back up the control database, distributor, targets and node configuration. Stop the service, preserve the previous package, and replace the application files at the same path. Start the service and check dashboard status, capture and destination checkpoints, and row validation before resuming normal operations.
 
-## HA design, not yet production-ready
+Avoid reverting the executable independently of incompatible metadata changes. Restore a consistent backup or use a version-compatible rollback. A restored target may need replay or reinitialization. Never advance its checkpoint by hand. A service restart does not protect against host failure, source CDC cleanup or loss of a shared PostgreSQL cluster. Qualify multi-node ownership, failover, backup restoration and replay under load before a production rollout.
 
-- Prefer two or more independent Windows service nodes in active/standby mode. Avoid relying on a shared local JSON file: move pipeline definitions and control-plane state into a durable, centrally accessible database before enabling automatic failover.
-- Existing PostgreSQL session advisory locks prevent simultaneous processing of a pipeline under normal conditions. Test lock loss, stale connections, source failover, and split-brain before claiming HA.
-- Keep distributor and target connection strings separate. They can reference different databases on the same PostgreSQL cluster or different clusters.
-- Run a health-checked load balancer or reverse proxy for the dashboard; workers must be independently supervised. A Windows Failover Cluster generic-service resource is an alternative active/passive deployment, but its shared-state and service identity requirements must be addressed.
-- Persist pipeline state and distributor commits outside individual Windows nodes. Back up both the distributor and target databases, and validate restore and replay.
-- The current test workflow does not provision SQL Server/PostgreSQL; integration tests requiring DR_TEST_SQLSERVER and DR_TEST_POSTGRES are skipped without configured database services. Add dedicated database integration jobs before production approval.
-- Publish artifacts are not automatically deployed to production. Add a protected, approval-gated deployment workflow after environment design is finalized.
+## Build and release checks
+
+- The Windows job builds and tests in Release mode, publishes a self-contained executable, creates a versioned archive and SHA-256 checksum, and installs the extracted archive on the hosted Windows runner. It checks the dashboard before and after restarting the service, then submits an empty setup form using an antiforgery token from before the restart to verify key persistence. The hosted runner has an SDK for the build. Validate the package on a clean target Windows Server image as part of deployment qualification.
+- The Linux job starts isolated SQL Server 2025 Developer with SQL Server Agent and PostgreSQL 17, waits for the database services and Agent, and runs the suite against disposable databases. Missing or skipped database integration tests fail the job. Both jobs retain TRX reports.
+- For releases, configure a tag protection ruleset for `v*` and required reviewers on the GitHub `release` environment. Only pushes of protected version tags such as `v1.2.3` can publish release assets. Both jobs must pass and the tagged commit must be on the default branch. Unprotected tags can produce CI artifacts only. No workflow installs on production servers.

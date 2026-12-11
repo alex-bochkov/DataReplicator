@@ -22,7 +22,12 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         return head;
     }
 
-    public async Task<CdcWindow> ReadWindowAsync(BoundPipeline pipeline, Position after, Lsn? limit, CancellationToken token)
+    public Task<CdcWindow> ReadWindowAsync(BoundPipeline pipeline, Position after, Lsn? limit, CancellationToken token)
+        => ReadWindowAsync(new CapturePlan(pipeline.Definition, pipeline.SourceSignature,
+            pipeline.Tables.Select(t => new CaptureTable(t.Index, t.Source, t.Columns.Select(c => c.Source).ToArray())).ToArray()),
+            after, limit, token);
+
+    public async Task<CdcWindow> ReadWindowAsync(CapturePlan pipeline, Position after, Lsn? limit, CancellationToken token)
     {
         await using var connection = await OpenAsync(token);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Snapshot, token);
@@ -339,7 +344,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
     }
 
     private async Task<Dictionary<string, Lsn>> RetentionAsync(
-        SqlConnection connection, SqlTransaction transaction, BoundPipeline pipeline, Position after, CancellationToken token)
+        SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline, Position after, CancellationToken token)
     {
         await using var command = Command(connection, transaction, """
             SELECT ct.capture_instance, sys.fn_cdc_get_min_lsn(ct.capture_instance),
@@ -402,7 +407,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         return positions;
     }
 
-    private async Task CheckDdlAsync(SqlConnection connection, SqlTransaction transaction, BoundPipeline pipeline,
+    private async Task CheckDdlAsync(SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline,
         Lsn after, Lsn upper, CancellationToken token)
     {
         var ids = pipeline.Tables.Select(table => table.Source.ChangeId);
@@ -419,7 +424,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         }
     }
 
-    private async Task<List<CdcRow>?> ReadRowsAsync(SqlConnection connection, SqlTransaction transaction, BoundPipeline pipeline,
+    private async Task<List<CdcRow>?> ReadRowsAsync(SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline,
         Lsn after, Lsn upper, CancellationToken token)
     {
         var rows = new List<CdcRow>();
@@ -428,8 +433,8 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         {
             var remaining = settings.WindowRows - rows.Count;
             // Measure MAX columns before fetching the projected row so a single LOB cannot overrun the window budget.
-            var lobBytes = table.Columns.Where(column => column.Source.Length == -1)
-                .Select(column => $"COALESCE(DATALENGTH({Identifiers.Sql(column.Source.Name)}), CONVERT(bigint, 0))").ToArray();
+            var lobBytes = table.Columns.Where(column => column.Length == -1)
+                .Select(column => $"COALESCE(DATALENGTH({Identifiers.Sql(column.Name)}), CONVERT(bigint, 0))").ToArray();
             var byteExpression = lobBytes.Length == 0 ? "CONVERT(bigint, 0)" : string.Join(" + ", lobBytes);
             await using var command = Command(connection, transaction, $"""
                 SELECT TOP (@rows) [__$start_lsn], [__$command_id], [__$seqval], [__$operation],
@@ -539,5 +544,27 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
                 await source.RemoveMarkerAsync(Marker);
             }
         }
+    }
+}
+
+
+// The capture worker needs only the SQL Server projection, even after a cold
+// restart with every target offline. Target identifiers never enter CDC queries.
+internal sealed record CaptureTable(int Index, SourceTable Source, SourceColumn[] Columns)
+{
+    public string SourceColumns => string.Join(", ", Columns.Select(c => Identifiers.Sql(c.Name)));
+}
+
+internal sealed record CapturePlan(PipelineDefinition Definition, string SourceSignature, CaptureTable[] Tables)
+{
+    public static CapturePlan Create(PipelineDefinition definition, SourceSchema schema)
+    {
+        var tables = definition.Tables.Select((mapping, index) =>
+        {
+            var table = schema.Tables.Single(t => t.CaptureInstance == mapping.CaptureInstance);
+            var columns = mapping.Columns.Select(c => table.Columns.Single(source => source.Name == c.Source)).ToArray();
+            return new CaptureTable(index, table, columns);
+        }).ToArray();
+        return new CapturePlan(definition, SqlServerSource.Signature(schema, definition), tables);
     }
 }

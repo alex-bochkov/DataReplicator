@@ -1,0 +1,133 @@
+@page
+@model ConnectionsModel
+@{
+    ViewData["Title"] = "Connections";
+    var rows = Model.Rows.ToArray();
+}
+<div class="page-heading">
+    <div>
+        <h1>Connections</h1>
+        <p class="muted">Define a SQL Server source and independent PostgreSQL databases for distribution and delivery.</p>
+    </div>
+    <a asp-page="/Setup" class="button primary">Add pipeline</a>
+</div>
+@if (Model.Message is { } message)
+{
+    <p class="notice" role="status">@message</p>
+}
+<div asp-validation-summary="All" class="errors" role="alert"></div>
+@if (Model.Managed)
+{
+    <form method="post" class="panel stack">
+        <h2>@(Model.Editing ? $"Replace credentials or edit {Model.Input.Name}" : "Add a connection")</h2>
+        <input type="hidden" name="replace" value="@(Model.Editing ? "true" : "false")" />
+        @if (Model.Editing)
+        {
+            <p class="muted">Enter the full replacement details. Saved credentials stay hidden. Keep the same server, port and database for connections in use.</p>
+            <input type="hidden" name="Input.Kind" value="@Model.Input.Kind" />
+        }
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="Input.Kind">Connection type</label>
+                <select asp-for="Input.Kind" disabled="@Model.Editing">
+                    <option value="Source">SQL Server source</option>
+                    <option value="Distributor">PostgreSQL distributor</option>
+                    <option value="Target">PostgreSQL target</option>
+                </select>
+            </div>
+            <div class="stack">
+                <label asp-for="Input.Name">Display name</label>
+                <input asp-for="Input.Name" required maxlength="100" readonly="@Model.Editing" />
+            </div>
+        </div>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="Input.Host">Server or instance</label>
+                <input asp-for="Input.Host" autocomplete="off" />
+            </div>
+            <div class="stack">
+                <label asp-for="Input.Port">Port</label>
+                <input asp-for="Input.Port" type="number" min="1" max="65535" placeholder="Default" />
+            </div>
+            <div class="stack">
+                <label asp-for="Input.Database">Database</label>
+                <input asp-for="Input.Database" autocomplete="off" />
+            </div>
+        </div>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="Input.UserName">Account</label>
+                <input asp-for="Input.UserName" autocomplete="off" />
+            </div>
+            <div class="stack">
+                <label for="db-password">Password</label>
+                <input id="db-password" name="Input.Password" type="password" autocomplete="new-password" />
+            </div>
+        </div>
+        <p class="muted small">Server certificates are verified. Leave account and password blank to use Windows authentication for SQL Server. The distributor and target can share a server, each with its own database.</p>
+        <details>
+            <summary>Advanced connection options</summary>
+            <div class="stack inset">
+                <label for="db-string">Full connection string</label>
+                <input id="db-string" name="Input.Advanced" type="password" autocomplete="new-password" />
+                <small>A full connection string overrides the server, account and database fields, including TLS options. Keep certificate verification enabled.</small>
+            </div>
+        </details>
+        <div class="actions">
+            <button type="submit" name="operation" value="save" class="primary">@(Model.Editing ? "Test and replace" : "Test and save")</button>
+            <button type="submit" name="operation" value="test">Test only</button>
+            @if (Model.Editing)
+            {
+                <a asp-page="/Connections">Cancel</a>
+            }
+        </div>
+    </form>
+}
+else
+{
+    <p class="notice">This service uses host-managed connections. You can test them here. Changes require access to the host configuration.</p>
+}
+<h2>Saved connections</h2>
+@if (rows.Length == 0)
+{
+    <p class="muted">Add your first connection above.</p>
+}
+else
+{
+    <div class="table-panel">
+        <table>
+            <thead><tr><th>Name</th><th>Role</th><th>Pipelines</th><th>Actions</th></tr></thead>
+            <tbody>
+                @foreach (var row in rows)
+                {
+                    <tr>
+                        <th scope="row">@row.Name</th>
+                        <td>@(row.Kind == EndpointKind.Source ? "SQL Server" : "PostgreSQL") @row.Kind</td>
+                        <td class="number">@row.Uses</td>
+                        <td>
+                            <form method="post" class="actions">
+                                <input type="hidden" name="Input.Kind" value="@row.Kind" />
+                                <input type="hidden" name="Input.Name" value="@row.Name" />
+                                <button type="submit" name="operation" value="test-saved">Test</button>
+                                @if (Model.Managed)
+                                {
+                                    <a asp-page="/Connections" asp-route-kind="@row.Kind" asp-route-edit="@row.Name">Edit</a>
+                                    @if (row.Uses == 0)
+                                    {
+                                        <details>
+                                            <summary>Remove</summary>
+                                            <div class="stack inset">
+                                                <label class="check"><input name="confirmed" value="true" type="checkbox" /> Remove @row.Name permanently</label>
+                                                <button type="submit" name="operation" value="remove">Confirm removal</button>
+                                            </div>
+                                        </details>
+                                    }
+                                }
+                            </form>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}

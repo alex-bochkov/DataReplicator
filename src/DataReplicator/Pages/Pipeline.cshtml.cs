@@ -18,8 +18,13 @@ public sealed class PipelineModel(PipelineCatalog catalog, PipelineWorker worker
         ? Partial("_PipelineStatus", new DashboardRow(Definition, Status))
         : NotFound();
 
-    public IActionResult OnPost(Guid id, PipelineAction action, bool confirmed)
+    public async Task<IActionResult> OnPostAsync(Guid id, PipelineAction? action, bool confirmed, CancellationToken token)
     {
+        if (!ModelState.IsValid || action is null || !Enum.IsDefined(action.Value))
+            return BadRequest();
+        if (action == PipelineAction.Initialize && !User.IsInRole("Admin"))
+            return Forbid();
+
         if (!Load(id))
         {
             return NotFound();
@@ -32,10 +37,23 @@ public sealed class PipelineModel(PipelineCatalog catalog, PipelineWorker worker
             PipelineAction.Validate when Status.Checkpoint is null || Status.Paused
                 || Status.Phase == PipelinePhase.ReinitializationRequired =>
                 "Validation requires an initialized, running pipeline.",
-            _ => worker.Queue(Definition, action) ? "Action queued." : "The pipeline is already handling an action."
+            _ => await QueueAsync(action.Value, token)
         };
 
         return RedirectToPage(new { id });
+    }
+
+    private async Task<string> QueueAsync(PipelineAction action, CancellationToken token)
+    {
+        try
+        {
+            return await worker.QueueAsync(Definition, action, token)
+                ? "Action queued." : "The pipeline could not accept this action. Check its status and try again.";
+        }
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            return ReplicationErrors.Describe(error);
+        }
     }
 
     private bool Load(Guid id)

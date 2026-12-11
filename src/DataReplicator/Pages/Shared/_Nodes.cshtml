@@ -1,0 +1,64 @@
+@model ClusterModel
+@if (Model.ReadError is { } error)
+{
+    <p class="notice error" role="alert">Unable to refresh cluster state. @error</p>
+}
+else
+{
+    var available = Model.Nodes.Count(node => node.Online && node.Enabled);
+    <div class="metrics">
+        <div class="metric"><span>Local worker</span><strong>@(Model.Leader ? "Active" : "Not active")</strong></div>
+        <div class="metric"><span>Local service</span><strong class="status @(Model.Healthy ? "healthy" : "failing")">@(Model.Healthy ? "Healthy" : "Degraded")</strong></div>
+        <div class="metric"><span>Online and enabled</span><strong>@available of @Model.Nodes.Count</strong></div>
+    </div>
+    @if (available < 2)
+    {
+        <p class="notice @(available == 0 ? "error" : "")" role="status">
+            @(available == 0 ? "No enabled worker is reporting a recent heartbeat." : "Only one enabled node is online. Automatic failover requires a second available node.")
+        </p>
+    }
+    <div class="table-panel">
+        <table>
+            <thead><tr><th>Host and node ID</th><th>Heartbeat</th><th>Last seen</th><th>Workers</th><th>Actions</th></tr></thead>
+            <tbody>
+                @foreach (var node in Model.Nodes)
+                {
+                    <tr>
+                        <th scope="row">
+                            @node.Host
+                            @if (node.Id == Model.LocalId)
+                            {
+                                <span class="status neutral">This node</span>
+                            }
+                            <small><code>@node.Id</code></small>
+                        </th>
+                        <td><span class="status @(node.Online ? "healthy" : "failing")">@(node.Online ? "Online" : "Offline")</span></td>
+                        <td><time datetime="@node.LastSeenUtc.ToString("O")">@node.LastSeenUtc.ToString("u")</time></td>
+                        <td>@(node.Enabled ? "Enabled" : "Disabled")</td>
+                        <td>
+                            @if (node.Enabled && !Model.Nodes.Any(other => other.Id != node.Id && other.Online && other.Enabled))
+                            {
+                                <small>Keep one available worker</small>
+                            }
+                            else
+                            {
+                                <details>
+                                    <summary>@(node.Enabled ? "Disable workers" : "Enable workers")</summary>
+                                    <form class="stack inset" method="post" asp-page="/Cluster">
+                                        <input type="hidden" name="id" value="@node.Id" />
+                                        <input type="hidden" name="enabled" value="@(node.Enabled ? "false" : "true")" />
+                                        <label class="check">
+                                            <input type="checkbox" name="confirmed" value="true" required />
+                                            @(node.Enabled ? "Allow failover if this node is active." : "Allow this node to run replication.")
+                                        </label>
+                                        <button type="submit">Confirm change</button>
+                                    </form>
+                                </details>
+                            }
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}

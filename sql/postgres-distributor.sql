@@ -41,3 +41,27 @@ CREATE INDEX IF NOT EXISTS ix_distributor_transactions_captured_at
 -- Apply protocol: consumer checkpoints are hints only; authoritative applied
 -- checkpoints remain atomic with target data in each destination database.
 -- Retention must honor every enabled consumer's acknowledged checkpoint.
+
+-- Additions to the original draft. Never assume existing payloads can be decoded.
+-- A legacy stream with no verified schema requires a fresh snapshot.
+ALTER TABLE data_replicator_distributor.streams
+    ADD COLUMN IF NOT EXISTS source_schema jsonb,
+    ADD COLUMN IF NOT EXISTS floor_lsn bytea,
+    ADD COLUMN IF NOT EXISTS source_time timestamp,
+    ADD COLUMN IF NOT EXISTS retained_bytes bigint NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS captured_sequence bigint NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS capture_node text;
+ALTER TABLE data_replicator_distributor.transactions
+    ADD COLUMN IF NOT EXISTS previous_lsn bytea,
+    ADD COLUMN IF NOT EXISTS payload_binary bytea,
+    ADD COLUMN IF NOT EXISTS sequence_number bigint,
+    ADD COLUMN IF NOT EXISTS payload_bytes integer;
+ALTER TABLE data_replicator_distributor.consumers
+    ADD COLUMN IF NOT EXISTS snapshot_lsn bytea,
+    ADD COLUMN IF NOT EXISTS apply_node text;
+CREATE UNIQUE INDEX IF NOT EXISTS ix_distributor_sequence
+    ON data_replicator_distributor.transactions(stream_id, sequence_number);
+CREATE TABLE IF NOT EXISTS data_replicator_distributor.schema_version (
+    version integer PRIMARY KEY
+);
+INSERT INTO data_replicator_distributor.schema_version(version) VALUES (1) ON CONFLICT DO NOTHING;

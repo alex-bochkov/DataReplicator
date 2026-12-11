@@ -1,24 +1,51 @@
 @model DashboardRow[]
 @if (Model.Length == 0)
 {
-    <div class="panel">
+    <div class="panel stack">
         <h2>No pipelines configured</h2>
-        <p>Choose a SQL Server source and PostgreSQL destination to set up the first pipeline.</p>
+        @if (User.IsInRole("Admin"))
+        {
+            <p>Start with a SQL Server source, a PostgreSQL distributor and a PostgreSQL target. Then create a pipeline and review its snapshot.</p>
+            <a class="button" asp-page="/Connections">Set up connections</a>
+        }
+        else
+        {
+            <p>Ask an administrator to configure the first pipeline.</p>
+        }
     </div>
 }
 else
 {
     <div class="table-panel">
         <table>
-            <thead><tr><th>Pipeline</th><th>Source</th><th>Destination</th><th>Status</th><th>Apply lag</th><th>Checkpoint</th></tr></thead>
+            <thead><tr><th>Pipeline</th><th>Source</th><th>Distributor</th><th>Target</th><th>Status</th><th>Capture head age</th><th>Pending records</th><th>Apply lag</th><th>Applied LSN</th></tr></thead>
             <tbody>
                 @foreach (var row in Model)
                 {
                     <tr>
                         <th scope="row"><a asp-page="/Pipeline" asp-route-id="@row.Pipeline.Id">@row.Pipeline.Name</a></th>
                         <td>@row.Pipeline.Source</td>
+                        <td>
+                            @(row.Pipeline.Distributor ?? "Direct")
+                            @if (row.Pipeline.Distributor is not null && row.Status.BacklogBytes is not null)
+                            {
+                                <small>@Display.Size(row.Status.BacklogBytes) retained</small>
+                            }
+                        </td>
                         <td>@row.Pipeline.Target</td>
-                        <td><span class="status @Display.PhaseClass(row.Status.Phase)">@Display.Phase(row.Status.Phase)</span></td>
+                        <td>
+                            <span class="status @Display.PhaseClass(row.Status.Phase)">@Display.Phase(row.Status.Phase)</span>
+                            @if (row.Status.CaptureError is not null)
+                            {
+                                <span class="status failing">Capture failed</span>
+                            }
+                            @if (row.Status.Tables?.Any(t => t.Validation?.Matches == false) == true)
+                            {
+                                <span class="status failing">Validation mismatch</span>
+                            }
+                        </td>
+                        <td>@Display.Duration(row.Status.CaptureLag)</td>
+                        <td class="number">@(row.Status.Backlog?.ToString("N0") ?? "-")</td>
                         <td>@Display.Duration(row.Status.ApplyLag)</td>
                         <td><code>@Display.Value(row.Status.Checkpoint)</code></td>
                     </tr>

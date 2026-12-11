@@ -1,0 +1,37 @@
+@page
+@model BootstrapModel
+@{
+    ViewData["Title"] = "Configure this node";
+}
+<section class="panel narrow">
+    <h1>Configure this node</h1>
+    <p>Choose an existing PostgreSQL database for shared settings. It can also host the distributor. The first node creates the control schema.</p>
+    <form method="post" class="stack">
+        <div asp-validation-summary="All" class="errors" role="alert"></div>
+        <label>Deployment
+            <select asp-for="Join">
+                <option value="false">Create a new catalog</option>
+                <option value="true">Join an existing catalog</option>
+            </select>
+        </label>
+        <label>PostgreSQL host <input asp-for="Host" autocomplete="off" /></label>
+        <label>Port <input asp-for="Port" min="1" max="65535" /></label>
+        <label>Control database <input asp-for="Database" autocomplete="off" /></label>
+        <label>Database user <input asp-for="UserName" autocomplete="off" /></label>
+        <label>Database password <input asp-for="DatabasePassword" type="password" autocomplete="new-password" /></label>
+        <details>
+            <summary>Advanced PostgreSQL connection</summary>
+            <p>The fields above verify the server certificate and hostname. A complete connection string here overrides them.</p>
+            <label>Connection string <input asp-for="Advanced" type="password" autocomplete="off" /></label>
+        </details>
+        <h2>Dashboard access</h2>
+        <p>Use at least 16 characters. Keep the administrator password in a secure location. You need it to decrypt the catalog on new nodes.</p>
+        <label>Administrator password <input asp-for="AdminPassword" type="password" autocomplete="new-password" required minlength="16" /></label>
+        <label>Confirm administrator password <input asp-for="ConfirmPassword" type="password" autocomplete="new-password" required /></label>
+        <label>Optional operator password for a new catalog
+            <input asp-for="OperatorPassword" type="password" autocomplete="new-password" minlength="16" />
+        </label>
+        <p>Operators can monitor, pause, resume and validate pipelines. Only administrators can initialize snapshots and manage connections, settings and mappings. Joining a catalog preserves its existing roles.</p>
+        <button type="submit" class="primary">Connect and configure</button>
+    </form>
+</section>

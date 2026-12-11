@@ -1,7 +1,5 @@
 using System.ComponentModel.DataAnnotations;
 using System.Security.Claims;
-using System.Security.Cryptography;
-using System.Text;
 using DataReplicator.Replication;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -9,13 +7,13 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.AspNetCore.RateLimiting;
-using Microsoft.Extensions.Options;
 
 namespace DataReplicator.Pages;
 
 [AllowAnonymous]
 [EnableRateLimiting("login")]
-public sealed class LoginModel(IOptions<ReplicationOptions> options) : PageModel
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+public sealed class LoginModel(ControlPlane control) : PageModel
 {
     [BindProperty, Required, StringLength(512)]
     public string Password { get; set; } = "";
@@ -23,7 +21,10 @@ public sealed class LoginModel(IOptions<ReplicationOptions> options) : PageModel
     [BindProperty(SupportsGet = true)]
     public string? ReturnUrl { get; set; }
 
-    public bool Configured => options.Value.OperatorPassword is { Length: >= 16 and <= 512 };
+    public bool Configured => control.Ready;
+    public bool Managed => control.IsManaged;
+
+    public IActionResult OnGet() => control.NeedsSetup ? RedirectToPage("/Bootstrap") : Page();
 
     public async Task<IActionResult> OnPostAsync()
     {
@@ -32,15 +33,15 @@ public sealed class LoginModel(IOptions<ReplicationOptions> options) : PageModel
             return Page();
         }
 
-        var expected = SHA256.HashData(Encoding.UTF8.GetBytes(options.Value.OperatorPassword!));
-        var actual = SHA256.HashData(Encoding.UTF8.GetBytes(Password));
-        if (!CryptographicOperations.FixedTimeEquals(actual, expected))
+        if (control.Authenticate(Password) is not { } role)
         {
-            ModelState.AddModelError("", "The operator password did not match.");
+            ModelState.AddModelError("", "The password did not match.");
             return Page();
         }
 
-        var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "Operator")], CookieAuthenticationDefaults.AuthenticationScheme);
+        var identity = new ClaimsIdentity([
+            new Claim(ClaimTypes.Name, role), new Claim(ClaimTypes.Role, role), new Claim("node", control.NodeId.ToString("N"))
+        ], CookieAuthenticationDefaults.AuthenticationScheme);
         await HttpContext.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity));
         return Url.IsLocalUrl(ReturnUrl) ? LocalRedirect(ReturnUrl) : RedirectToPage("/Index");
     }

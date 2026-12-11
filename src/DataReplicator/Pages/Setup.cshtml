@@ -7,15 +7,20 @@
     <div>
         <a class="back" asp-page="/Index">All pipelines</a>
         <h1>Add replication pipeline</h1>
+        <p class="muted">Test the route, map the tables and review the snapshot before starting.</p>
+    </div>
+    <div>
+        <a class="button" asp-page="/Connections">Manage connections</a>
     </div>
 </div>
 <div asp-validation-summary="All" class="errors" role="alert"></div>
 @if (Model.Sources.Count == 0 || Model.Targets.Count == 0)
 {
-    <p class="notice">Configure at least one connection in <code>Replication__Sources</code> and <code>Replication__Targets</code>.</p>
+    <p class="notice">Add a SQL Server source and PostgreSQL target in <a asp-page="/Connections">Connections</a>. For durable delivery, add a distributor as well.</p>
 }
 else
 {
+    <h2>1. Choose a delivery route</h2>
     <form method="get" class="panel connection-form">
         <div class="stack field">
             <label asp-for="Source">SQL Server source</label>
@@ -25,6 +30,31 @@ else
                 {
                     <option value="@name">@name</option>
                 }
+            </select>
+        </div>
+        <div class="stack field">
+            <label asp-for="Route">Delivery</label>
+            <select asp-for="Route" required>
+                <option value="">Choose a distributor</option>
+                @if (Model.Distributors.Count > 0)
+                {
+                    <optgroup label="New distributor stream">
+                        @foreach (var distributor in Model.Distributors.Order())
+                        {
+                            <option value="new:@distributor">@distributor</option>
+                        }
+                    </optgroup>
+                }
+                @if (Model.Streams.Any())
+                {
+                    <optgroup label="Subscribe to an existing stream">
+                        @foreach (var pipeline in Model.Streams)
+                        {
+                            <option value="share:@pipeline.Id">@pipeline.Name (@pipeline.Source via @pipeline.Distributor)</option>
+                        }
+                    </optgroup>
+                }
+                <option value="direct">Direct delivery without a distributor</option>
             </select>
         </div>
         <div class="stack field">
@@ -39,10 +69,11 @@ else
         </div>
         <button type="submit">Test connections and discover tables</button>
     </form>
+    <p class="muted small inset">A distributor can keep capturing changes when a target goes offline. Direct delivery relies entirely on SQL Server CDC retention.</p>
 }
 @if (Model.TargetDatabase is { } database)
 {
-    <p class="notice">Connected to @Model.Source and @database.</p>
+    <p class="notice">Connected to @Model.Source @(Model.Distributor is null ? "directly" : $"via {Model.Distributor}") for delivery to @Model.Target (@database).</p>
     @if (Model.Tables.Count == 0)
     {
         <p>No user tables with CDC were found.</p>
@@ -50,14 +81,22 @@ else
     else
     {
         <form method="post" class="stack">
-            <input asp-for="Source" type="hidden" />
-            <input asp-for="Target" type="hidden" />
+            <h2>2. Map source tables to @Model.Target</h2>
+            <input asp-for="Source" type="hidden" id="selected-source" />
+            <input asp-for="Route" type="hidden" id="selected-route" />
+            <input asp-for="Target" type="hidden" id="selected-target" />
             <div class="stack field">
                 <label asp-for="Name">Pipeline name</label>
                 <input asp-for="Name" required maxlength="100" />
             </div>
-            <h2>Table mappings</h2>
-            <p class="muted">Select the CDC captures to replicate. Create the destination tables first and include every primary key column.</p>
+            @if (Model.Shared is { } shared)
+            {
+                <p class="muted">This target shares the capture stream of @shared.Name. Keep the source columns in the same order. You can change the destination schema, table and column names.</p>
+            }
+            else
+            {
+                <p class="muted">Select CDC captures to replicate. Create destination tables first and include every primary key column.</p>
+            }
             @for (var index = 0; index < Model.Tables.Count; index++)
             {
                 var table = Model.Catalog.FirstOrDefault(candidate => candidate.CaptureInstance == Model.Tables[index].Capture);
@@ -66,7 +105,15 @@ else
                 <fieldset class="panel mapping">
                     <legend>@(table?.DisplayName ?? Model.Tables[index].Capture)</legend>
                     <input asp-for="Tables[index].Capture" type="hidden" />
-                    <label class="check"><input asp-for="Tables[index].Selected" /> Replicate <code>@Model.Tables[index].Capture</code></label>
+                    @if (Model.Shared is null)
+                    {
+                        <label class="check"><input asp-for="Tables[index].Selected" /> Replicate <code>@Model.Tables[index].Capture</code></label>
+                    }
+                    else
+                    {
+                        <input type="hidden" asp-for="Tables[index].Selected" />
+                        <code>@Model.Tables[index].Capture</code>
+                    }
                     <p class="muted small">Primary key @(keys.Length == 0 ? "unavailable" : string.Join(", ", keys))</p>
                     <div class="mapping-fields">
                         <div class="stack field">
@@ -85,6 +132,8 @@ else
                 </fieldset>
             }
             <p id="mapping-format" class="muted small">Enter one <code>source_column=destination_column</code> mapping per line.</p>
+            <h2>3. Review and save</h2>
+            <p>Saving checks the mappings. Replication starts only after you confirm a snapshot on the pipeline page.</p>
             <button type="submit" class="primary">Save pipeline</button>
         </form>
     }

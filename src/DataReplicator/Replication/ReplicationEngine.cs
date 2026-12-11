@@ -3,7 +3,7 @@ using Npgsql;
 
 namespace DataReplicator.Replication;
 
-public sealed class ReplicationEngine(
+public sealed partial class ReplicationEngine(
     DatabaseConnections connections, IOptions<ReplicationOptions> settings, ILogger<ReplicationEngine> logger)
 {
     public async Task<IReadOnlyList<SourceTable>> DiscoverAsync(string endpoint, CancellationToken token)
@@ -21,7 +21,12 @@ public sealed class ReplicationEngine(
 
     public async Task CheckDefinitionAsync(PipelineDefinition pipeline, CancellationToken token)
     {
-        PipelineCatalog.Validate(pipeline);
+        PipelineCatalog.ValidateCatalog([pipeline], settings.Value);
+        if (pipeline.Distributor is { } name)
+        {
+            await using var db = await connections.Distributor(name).OpenConnectionAsync(token);
+            await CheckSeparateAsync(db, pipeline.Target, token);
+        }
         var source = Source(pipeline.Source);
         await using var connection = await connections.Target(pipeline.Target).OpenConnectionAsync(token);
         await BindAsync(pipeline, source, new PostgresTarget(connection, pipeline.Id), null, token);
@@ -45,6 +50,7 @@ public sealed class ReplicationEngine(
 
         try
         {
+            run.SetApplyOwner(Environment.MachineName);
             await target.EnsureStateAsync(token);
             var state = await target.ReadStateAsync(null, forUpdate: false, token);
             run.SetState(state);
@@ -78,6 +84,11 @@ public sealed class ReplicationEngine(
                     }
 
                     return false;
+                }
+
+                if (pipeline.Distributor is not null)
+                {
+                    return await SubscribeAsync(pipeline, target, state, run, action, token);
                 }
 
                 var bound = await BindRunningAsync(pipeline, source, target, state.Signature, token);
@@ -134,7 +145,8 @@ public sealed class ReplicationEngine(
         PipelineState previous, PipelineRun run, CancellationToken token)
     {
         run.StartLoad();
-        var bound = await BindAsync(definition, source, target, null, token);
+        var schema = await source.InspectAsync(token);
+        var bound = await BindSchemaAsync(definition, schema, target, null, token);
         await using var transaction = await target.BeginWriteAsync(token);
         foreach (var table in bound.Tables)
         {
@@ -198,7 +210,22 @@ public sealed class ReplicationEngine(
         }
 
         await target.PublishAsync(bound, previous, checkpoint, counts, transaction, token);
-        await transaction.CommitAsync(token);
+        if (definition.Distributor is { } distributor)
+        {
+            await using var db = await connections.Distributor(distributor).OpenConnectionAsync(token);
+            await CheckSeparateAsync(db, definition.Target, token);
+            var store = new PostgresDistributor(db, definition);
+            var selected = definition.Tables.Select(t => t.CaptureInstance).Append(SqlServerSource.MarkerCapture).ToHashSet();
+            var projection = schema with { Tables = schema.Tables.Where(t => selected.Contains(t.CaptureInstance)).ToArray() };
+            using var sql = connections.Source(definition.Source);
+            await store.RegisterAsync(projection, sql.Database, checkpoint, token);
+            await transaction.CommitAsync(token);
+            await store.AcknowledgeAsync(checkpoint, token);
+        }
+        else
+        {
+            await transaction.CommitAsync(token);
+        }
         run.SetState(await target.ReadStateAsync(null, forUpdate: false, token));
     }
 
@@ -208,12 +235,21 @@ public sealed class ReplicationEngine(
         run.SetPhase(PipelinePhase.Validating, "Aligning both databases at a validation marker.");
         await using var fence = await source.StartFenceAsync(bound, token);
         var marker = await source.WaitForMarkerAsync(fence.Marker, token);
-        do
+        if (marker.Lsn < checkpoint.Lsn)
+            throw new ReinitializationRequiredException("Validation marker precedes the target checkpoint.");
+        if (bound.Definition.Distributor is not null)
         {
-            var window = await source.ReadWindowAsync(bound, checkpoint, marker.Lsn, token);
-            run.SetWindow(bound, window);
-            checkpoint = await ApplyLiveAsync(bound, target, window, checkpoint, run, stopForAction: false, token);
-        } while (checkpoint.Lsn < marker.Lsn);
+            await AlignSubscriberAsync(bound, target, checkpoint, marker, run, token);
+        }
+        else
+        {
+            do
+            {
+                var window = await source.ReadWindowAsync(bound, checkpoint, marker.Lsn, token);
+                run.SetWindow(bound, window);
+                checkpoint = await ApplyLiveAsync(bound, target, window, checkpoint, run, stopForAction: false, token);
+            } while (checkpoint.Lsn < marker.Lsn);
+        }
 
         await using var transaction = await target.BeginValidationAsync(token);
         var validations = new List<TableValidation>();
@@ -279,7 +315,12 @@ public sealed class ReplicationEngine(
     internal static async Task<BoundPipeline> BindAsync(PipelineDefinition pipeline, SqlServerSource source,
         PostgresTarget target, NpgsqlTransaction? transaction, CancellationToken token)
     {
-        var sourceSchema = await source.InspectAsync(token);
+        return await BindSchemaAsync(pipeline, await source.InspectAsync(token), target, transaction, token);
+    }
+
+    internal static async Task<BoundPipeline> BindSchemaAsync(PipelineDefinition pipeline, SourceSchema sourceSchema,
+        PostgresTarget target, NpgsqlTransaction? transaction, CancellationToken token)
+    {
         CheckSource(sourceSchema);
         var tables = new BoundTable[pipeline.Tables.Length];
         for (var index = 0; index < pipeline.Tables.Length; index++)
@@ -338,6 +379,8 @@ public sealed class ReplicationEngine(
             pipeline.Source, pipeline.Target, pipeline.Tables, sourceSignature,
             Targets = tables.Select(table => table.Target).ToArray(), foreignKeys
         });
+        if (pipeline.Distributor is not null)
+            signature = BoundPipeline.Fingerprint(new { signature, pipeline.Distributor, pipeline.EffectiveStreamId });
         return new BoundPipeline(pipeline, tables, insertOrder, sourceSignature, signature);
     }
 
