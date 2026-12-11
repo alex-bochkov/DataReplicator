@@ -4,8 +4,12 @@
     ViewData["Title"] = "Sign in";
 }
 <section class="panel narrow">
-    <h1>Operator sign-in</h1>
-    @if (!Model.Configured)
+    <h1>Dashboard sign-in</h1>
+    @if (!Model.Configured && Model.Managed)
+    {
+        <p class="notice">The shared catalog is unavailable. Sign in again once this node reconnects.</p>
+    }
+    else if (!Model.Configured)
     {
         <p class="notice">Set <code>Replication__OperatorPassword</code> to an operator password of 16 to 512 characters and restart the service.</p>
     }
@@ -14,9 +18,13 @@
         <form method="post" class="stack">
             <div asp-validation-summary="All" class="errors" role="alert"></div>
             <input asp-for="ReturnUrl" type="hidden" />
-            <label asp-for="Password">Operator password</label>
+            <label asp-for="Password">Administrator or operator password</label>
             <input asp-for="Password" type="password" autocomplete="current-password" required />
             <button type="submit" class="primary">Sign in</button>
         </form>
+    }
+    @if (Model.Managed)
+    {
+        <p><a asp-page="/Bootstrap" asp-route-recover="true">Update the control connection on this server</a> (local administrator access)</p>
     }
 </section>

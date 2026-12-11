@@ -6,7 +6,7 @@ using Npgsql;
 
 namespace DataReplicator.Tests;
 
-public sealed class ReplicationIntegrationTests
+public sealed partial class ReplicationIntegrationTests
 {
     public static bool DatabasesConfigured =>
         !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DR_TEST_SQLSERVER"))

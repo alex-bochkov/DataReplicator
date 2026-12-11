@@ -22,7 +22,12 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         return head;
     }
 
-    public async Task<CdcWindow> ReadWindowAsync(BoundPipeline pipeline, Position after, Lsn? limit, CancellationToken token)
+    public Task<CdcWindow> ReadWindowAsync(BoundPipeline pipeline, Position after, Lsn? limit, CancellationToken token)
+        => ReadWindowAsync(new CapturePlan(pipeline.Definition, pipeline.SourceSignature,
+            pipeline.Tables.Select(t => new CaptureTable(t.Index, t.Source, t.Columns.Select(c => c.Source).ToArray())).ToArray()),
+            after, limit, token);
+
+    public async Task<CdcWindow> ReadWindowAsync(CapturePlan pipeline, Position after, Lsn? limit, CancellationToken token)
     {
         await using var connection = await OpenAsync(token);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Snapshot, token);
@@ -38,11 +43,11 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
             throw new ReinitializationRequiredException("The SQL Server capture head moved behind the saved checkpoint.");
         }
 
-        var minimums = await RetentionAsync(connection, transaction, pipeline, after, token);
+        var (minimums, retentionStart) = await RetentionAsync(connection, transaction, pipeline, after, token);
         var upper = limit is { } ceiling && ceiling < head.Lsn ? ceiling : head.Lsn;
         if (upper <= after.Lsn)
         {
-            return new CdcWindow(head, sourceNow, after, [], minimums, new int[pipeline.Tables.Length]);
+            return new CdcWindow(head, sourceNow, after, [], minimums, new int[pipeline.Tables.Length], retentionStart);
         }
 
         var positions = await ReadPositionsAsync(connection, transaction, after.Lsn, upper, token);
@@ -92,7 +97,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
                 }
 
                 await transaction.CommitAsync(token);
-                return new CdcWindow(head, sourceNow, through, transactions, minimums, changeCounts);
+                return new CdcWindow(head, sourceNow, through, transactions, minimums, changeCounts, retentionStart);
             }
 
             if (count == 1)
@@ -338,18 +343,21 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         return (new Position(lsn, row.IsDBNull(1) ? null : row.GetDateTime(1)), row.GetDateTime(2));
     }
 
-    private async Task<Dictionary<string, Lsn>> RetentionAsync(
-        SqlConnection connection, SqlTransaction transaction, BoundPipeline pipeline, Position after, CancellationToken token)
+    private async Task<(Dictionary<string, Lsn>, DateTime?)> RetentionAsync(
+        SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline, Position after, CancellationToken token)
     {
         await using var command = Command(connection, transaction, """
             SELECT ct.capture_instance, sys.fn_cdc_get_min_lsn(ct.capture_instance),
-                   sys.fn_cdc_increment_lsn(@checkpoint)
+                   sys.fn_cdc_increment_lsn(@checkpoint),
+                   sys.fn_cdc_map_lsn_to_time(sys.fn_cdc_get_min_lsn(ct.capture_instance))
             FROM cdc.change_tables AS ct
             """);
         command.Parameters.Add("@checkpoint", SqlDbType.Binary, 10).Value = after.Lsn.ToArray();
         await using var reader = await command.ExecuteReaderAsync(token);
         var selected = pipeline.Tables.Select(table => table.Source.CaptureInstance).ToHashSet(StringComparer.Ordinal);
         var minimums = new Dictionary<string, Lsn>(StringComparer.Ordinal);
+        DateTime? latestStart = null;
+        var hasAllTimes = true;
         while (await reader.ReadAsync(token))
         {
             var capture = reader.GetString(0);
@@ -370,6 +378,8 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
                     $"CDC retention advanced past the checkpoint for {capture}. Oldest retained LSN is {minimum}.");
             }
 
+            if (reader.IsDBNull(3)) hasAllTimes = false;
+            else if (latestStart is null || latestStart < reader.GetDateTime(3)) latestStart = reader.GetDateTime(3);
             minimums.Add(capture, minimum);
         }
 
@@ -378,7 +388,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
             throw new ReinitializationRequiredException("A configured capture instance is missing.");
         }
 
-        return minimums;
+        return (minimums, hasAllTimes ? latestStart : null);
     }
 
     private async Task<List<Position>> ReadPositionsAsync(
@@ -402,7 +412,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         return positions;
     }
 
-    private async Task CheckDdlAsync(SqlConnection connection, SqlTransaction transaction, BoundPipeline pipeline,
+    private async Task CheckDdlAsync(SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline,
         Lsn after, Lsn upper, CancellationToken token)
     {
         var ids = pipeline.Tables.Select(table => table.Source.ChangeId);
@@ -419,7 +429,7 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         }
     }
 
-    private async Task<List<CdcRow>?> ReadRowsAsync(SqlConnection connection, SqlTransaction transaction, BoundPipeline pipeline,
+    private async Task<List<CdcRow>?> ReadRowsAsync(SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline,
         Lsn after, Lsn upper, CancellationToken token)
     {
         var rows = new List<CdcRow>();
@@ -428,8 +438,8 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         {
             var remaining = settings.WindowRows - rows.Count;
             // Measure MAX columns before fetching the projected row so a single LOB cannot overrun the window budget.
-            var lobBytes = table.Columns.Where(column => column.Source.Length == -1)
-                .Select(column => $"COALESCE(DATALENGTH({Identifiers.Sql(column.Source.Name)}), CONVERT(bigint, 0))").ToArray();
+            var lobBytes = table.Columns.Where(column => column.Length == -1)
+                .Select(column => $"COALESCE(DATALENGTH({Identifiers.Sql(column.Name)}), CONVERT(bigint, 0))").ToArray();
             var byteExpression = lobBytes.Length == 0 ? "CONVERT(bigint, 0)" : string.Join(" + ", lobBytes);
             await using var command = Command(connection, transaction, $"""
                 SELECT TOP (@rows) [__$start_lsn], [__$command_id], [__$seqval], [__$operation],
@@ -539,5 +549,27 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
                 await source.RemoveMarkerAsync(Marker);
             }
         }
+    }
+}
+
+
+// The capture worker needs only the SQL Server projection, even after a cold
+// restart with every target offline. Target identifiers never enter CDC queries.
+internal sealed record CaptureTable(int Index, SourceTable Source, SourceColumn[] Columns)
+{
+    public string SourceColumns => string.Join(", ", Columns.Select(c => Identifiers.Sql(c.Name)));
+}
+
+internal sealed record CapturePlan(PipelineDefinition Definition, string SourceSignature, CaptureTable[] Tables)
+{
+    public static CapturePlan Create(PipelineDefinition definition, SourceSchema schema)
+    {
+        var tables = definition.Tables.Select((mapping, index) =>
+        {
+            var table = schema.Tables.Single(t => t.CaptureInstance == mapping.CaptureInstance);
+            var columns = mapping.Columns.Select(c => table.Columns.Single(source => source.Name == c.Source)).ToArray();
+            return new CaptureTable(index, table, columns);
+        }).ToArray();
+        return new CapturePlan(definition, SqlServerSource.Signature(schema, definition), tables);
     }
 }

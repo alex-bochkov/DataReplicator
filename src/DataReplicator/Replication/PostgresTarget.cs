@@ -8,6 +8,7 @@ namespace DataReplicator.Replication;
 
 internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineId)
 {
+    internal NpgsqlConnection Connection => connection;
     public const string MetadataSchema = "data_replicator";
     private const int WriteBatchSize = 256;
     private const long CatalogLock = 4452968787691197274;
@@ -119,6 +120,15 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         command.Parameters.AddWithValue("lsn", NpgsqlDbType.Bytea,
             error is TransactionApplyException apply ? apply.Lsn.ToArray() : DBNull.Value);
         command.Parameters.AddWithValue("reinitialize", reinitialize);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task ClearFailureAsync(CancellationToken token)
+    {
+        await using var command = StateCommand("""
+            UPDATE data_replicator.pipeline_state SET last_error=NULL, failed_lsn=NULL
+            WHERE pipeline_id=@id AND reinitialize_reason IS NULL
+            """);
         await command.ExecuteNonQueryAsync(token);
     }
 

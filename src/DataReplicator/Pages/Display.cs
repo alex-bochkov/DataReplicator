@@ -26,5 +26,14 @@ internal static class Display
         : $"{lag.Seconds}s"
         : "Unavailable";
 
+    public static string Size(long? bytes) => bytes switch
+    {
+        null => "-",
+        < 1024 => $"{bytes:N0} B",
+        < 1024 * 1024 => $"{bytes / 1024d:N1} KiB",
+        < 1024 * 1024 * 1024 => $"{bytes / (1024d * 1024):N1} MiB",
+        _ => $"{bytes / (1024d * 1024 * 1024):N1} GiB"
+    };
+
     public static string Value(string? value) => value ?? "-";
 }

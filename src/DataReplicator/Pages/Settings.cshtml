@@ -1,0 +1,76 @@
+@page
+@model SettingsModel
+@{
+    ViewData["Title"] = "Replication settings";
+}
+<div class="page-heading">
+    <div>
+        <h1>Replication settings</h1>
+        <p class="muted">These limits apply to all pipelines in this configuration.</p>
+    </div>
+</div>
+@if (Model.Message is { } message)
+{
+    <p class="notice" role="status">@message</p>
+}
+@if (!Model.Managed)
+{
+    <p class="notice">This installation uses host-managed settings. Current values are read-only.</p>
+}
+<form method="post" class="stack">
+    <div asp-validation-summary="All" class="errors" role="alert"></div>
+    <fieldset class="panel mapping stack" disabled="@(!Model.Managed)">
+        <legend>Polling and timeouts</legend>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="PollSeconds">Poll interval (seconds)</label>
+                <input asp-for="PollSeconds" type="number" min="1" max="300" required />
+            </div>
+            <div class="stack">
+                <label asp-for="CommandTimeoutSeconds">Command timeout (seconds)</label>
+                <input asp-for="CommandTimeoutSeconds" type="number" min="5" max="3600" required />
+            </div>
+            <div class="stack">
+                <label asp-for="MarkerTimeoutSeconds">Marker timeout (seconds)</label>
+                <input asp-for="MarkerTimeoutSeconds" type="number" min="5" max="3600" required />
+            </div>
+        </div>
+    </fieldset>
+    <fieldset class="panel mapping stack" disabled="@(!Model.Managed)">
+        <legend>CDC window</legend>
+        <p>Each window ends at a commit boundary. If a single transaction exceeds the row or size limit, capture stops until it fits.</p>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="WindowTransactions">Maximum transactions</label>
+                <input asp-for="WindowTransactions" type="number" min="1" max="1000" required />
+            </div>
+            <div class="stack">
+                <label asp-for="WindowRows">Maximum rows</label>
+                <input asp-for="WindowRows" type="number" min="2" max="1000000" required />
+            </div>
+            <div class="stack">
+                <label asp-for="WindowMiB">Maximum size (MiB)</label>
+                <input asp-for="WindowMiB" type="number" min="1" max="512" required />
+            </div>
+        </div>
+    </fieldset>
+    <fieldset class="panel mapping stack" disabled="@(!Model.Managed)">
+        <legend>PostgreSQL distributor</legend>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="RetentionHours">Minimum retention (hours)</label>
+                <input asp-for="RetentionHours" type="number" min="0" max="8760" required />
+                <small>Zero allows immediate cleanup of fully acknowledged records. A paused subscriber still retains the changes it needs.</small>
+            </div>
+            <div class="stack">
+                <label asp-for="DistributorLimitMiB">Stream capacity (MiB)</label>
+                <input asp-for="DistributorLimitMiB" type="number" min="1" max="1048576" required />
+                <small>At capacity, capture pauses. Allow room for the longest target outage and keep sufficient CDC history on SQL Server.</small>
+            </div>
+        </div>
+    </fieldset>
+    @if (Model.Managed)
+    {
+        <button type="submit" class="primary">Save settings</button>
+    }
+</form>
