@@ -124,8 +124,15 @@ internal sealed record BoundTable(
 
 internal sealed record BoundPipeline(
     PipelineDefinition Definition, BoundTable[] Tables,
-    BoundTable[] InsertOrder, string SourceSignature, string Signature)
+    BoundTable[] InsertOrder, string SourceSignature, string Signature, string? LegacySignature = null)
 {
+    public BoundPipeline RequireSignature(string? expected)
+    {
+        if (Signature == expected) return this;
+        if (expected is not null && LegacySignature == expected) return this with { Signature = expected };
+        throw new ReinitializationRequiredException("The source, capture instance, mappings, or destination schema changed.");
+    }
+
     public static string Fingerprint<T>(T value)
         => Convert.ToHexString(SHA256.HashData(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(value)));
 }
@@ -139,7 +146,7 @@ internal sealed record CdcTransaction(Position Position, IReadOnlyList<Change> C
 
 internal sealed record CdcWindow(
     Position Head, DateTime SourceNow, Position Through, IReadOnlyList<CdcTransaction> Transactions,
-    IReadOnlyDictionary<string, Lsn> Min, int[] ChangeCounts);
+    IReadOnlyDictionary<string, Lsn> Min, int[] ChangeCounts, DateTime? RetentionStart = null);
 
 internal sealed record PipelineState(
     Position? Checkpoint, string? Signature, bool Paused, string? ReinitializeReason,

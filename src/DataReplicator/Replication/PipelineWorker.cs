@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
+using Npgsql;
 using Microsoft.Extensions.Options;
 
 namespace DataReplicator.Replication;
@@ -20,8 +21,17 @@ public sealed record PipelineView(
     PipelinePhase Phase, string? Detail, string? Checkpoint = null, string? CaptureHead = null,
     TimeSpan? CaptureLag = null, TimeSpan? ApplyLag = null, bool Paused = false,
     DateTime? AppliedAt = null, DateTime? ValidatedAt = null, string? Error = null, string? FailedLsn = null,
-    string? ActionError = null, PipelineAction? PendingAction = null, TableProgress[]? Tables = null)
+    string? ActionError = null, PipelineAction? PendingAction = null, TableProgress[]? Tables = null,
+    string? DistributedThrough = null, long? Backlog = null, string? CaptureError = null, DateTime? CapturedAt = null,
+    string? CaptureOwner = null, string? ApplyOwner = null, long? BacklogBytes = null,
+    TimeSpan? RetentionMargin = null, TimeSpan? DistributionLag = null, long? CapacityBytes = null)
 {
+    public bool CapacityWarning => CapacityBytes is > 0 && BacklogBytes >= CapacityBytes * 0.8;
+    public bool RetentionWarning => RetentionMargin is { TotalMinutes: < 30 } &&
+        (DistributionLag ?? ApplyLag) is { TotalMinutes: >= 1 };
+    public bool HasAlert => CaptureError is not null || Error is not null || CapacityWarning || RetentionWarning
+        || Phase is PipelinePhase.Retrying or PipelinePhase.ReinitializationRequired or PipelinePhase.Waiting
+        || Tables?.Any(t => t.Validation is { Matches: false }) == true;
     public bool IsBusy => PendingAction is not null || Phase is PipelinePhase.Loading or PipelinePhase.CatchingUp
         or PipelinePhase.Publishing or PipelinePhase.Validating;
 }
@@ -32,8 +42,8 @@ internal sealed class PipelineRun(PipelineDefinition definition)
     private readonly Channel<PipelineAction> actions = Channel.CreateBounded<PipelineAction>(1);
     private PipelineView view = new(PipelinePhase.Waiting, null,
         Tables: definition.Tables.Select(table => new TableProgress(table.TargetName)).ToArray());
-    private Position? captureHead;
-    private Position? lastCheckpoint;
+    private volatile Position? captureHead;
+    private volatile Position? lastCheckpoint;
 
     public PipelineView View => Volatile.Read(ref view);
     public bool HasPending => actions.Reader.TryPeek(out _);
@@ -53,12 +63,44 @@ internal sealed class PipelineRun(PipelineDefinition definition)
         }
     }
 
-    public void CompleteAction() => Update(current => current with { PendingAction = null });
+    // Only the apply worker calls BeginAction, SetState and CompleteAction.
+    // A failed connection attempt must not reuse the last poll's paused flag.
+    private PipelineState? observedState;
+
+    public PipelineAction? BeginAction()
+    {
+        lock (gate)
+        {
+            observedState = null;
+            if (actions.Reader.TryRead(out var queued)) return queued;
+            if (view.PendingAction is not (PipelineAction.Pause or PipelineAction.Resume)) return null;
+            view = view with { ActionError = null };
+            return view.PendingAction;
+        }
+    }
+
+    public void CompleteAction() => Update(current =>
+    {
+        if (current.PendingAction is PipelineAction.Pause or PipelineAction.Resume)
+        {
+            var pause = current.PendingAction == PipelineAction.Pause;
+            var rejected = !pause && observedState?.ReinitializeReason is not null;
+            if (!rejected && observedState?.Paused != pause)
+            {
+                // Keep the request pending across backoff and retry before processing
+                // more data. Takeover also retries these two idempotent actions.
+                return current;
+            }
+        }
+        return current with { PendingAction = null };
+    });
+
     public void SetActionError(string error) => Update(current => current with { ActionError = error });
     public void SetPhase(PipelinePhase phase, string? detail) => Update(current => current with { Phase = phase, Detail = detail });
 
     public void SetState(PipelineState state)
     {
+        observedState = state;
         lastCheckpoint = state.Checkpoint;
         var phase = state.ReinitializeReason is not null ? PipelinePhase.ReinitializationRequired
             : state.Paused ? PipelinePhase.Paused
@@ -89,6 +131,33 @@ internal sealed class PipelineRun(PipelineDefinition definition)
         });
     }
 
+    public void SetApplyOwner(string owner) => Update(current => current with { ApplyOwner = owner });
+    public void SetCaptureError(string? error) => Update(current => current with { CaptureError = error });
+
+    public void SetStream(StreamState state) => Update(current => current with
+    {
+        DistributedThrough = state.Captured.Lsn.ToString(), Backlog = state.Backlog, CapturedAt = state.CapturedAt,
+        CaptureOwner = state.Owner, BacklogBytes = state.Bytes,
+        ApplyLag = Lag(captureHead?.SourceTime ?? state.Captured.SourceTime, lastCheckpoint?.SourceTime)
+    });
+
+    public void SetCaptured(CapturePlan plan, CdcWindow window)
+    {
+        captureHead = window.Head;
+        Update(current => current with
+        {
+            CaptureHead = window.Head.Lsn.ToString(), CaptureLag = Lag(window.SourceNow, window.Head.SourceTime),
+            CaptureError = null, CaptureOwner = Environment.MachineName, DistributedThrough = window.Through.Lsn.ToString(),
+            RetentionMargin = Lag(window.Through.SourceTime, window.RetentionStart),
+            DistributionLag = Lag(window.Head.SourceTime, window.Through.SourceTime),
+            ApplyLag = Lag(window.Head.SourceTime, lastCheckpoint?.SourceTime),
+            Tables = current.Tables!.Select((table, index) => table with
+            {
+                MinimumLsn = window.Min[plan.Tables[index].Source.CaptureInstance].ToString()
+            }).ToArray()
+        });
+    }
+
     public void StartLoad() => Update(current => current with
     {
         Phase = PipelinePhase.Loading,
@@ -101,6 +170,7 @@ internal sealed class PipelineRun(PipelineDefinition definition)
         captureHead = window.Head;
         Update(current => current with
         {
+            RetentionMargin = Lag(lastCheckpoint?.SourceTime, window.RetentionStart),
             CaptureHead = window.Head.Lsn.IsZero ? null : window.Head.Lsn.ToString(),
             CaptureLag = Lag(window.SourceNow, window.Head.SourceTime),
             ApplyLag = Lag(window.Head.SourceTime, lastCheckpoint?.SourceTime),
@@ -135,6 +205,8 @@ internal sealed class PipelineRun(PipelineDefinition definition)
         });
     }
 
+    public void ClearFailure() => Update(current => current with { Error = null, FailedLsn = null });
+
     public void SetFailure(Exception exception, bool reinitialize, bool fromAction)
     {
         var error = ReplicationErrors.Describe(exception);
@@ -161,36 +233,208 @@ internal sealed class PipelineRun(PipelineDefinition definition)
 }
 
 public sealed class PipelineWorker(
-    PipelineCatalog catalog, ReplicationEngine engine, IOptions<ReplicationOptions> options, ILogger<PipelineWorker> logger)
+    PipelineCatalog catalog, ReplicationEngine engine, IOptions<ReplicationOptions> options, ILogger<PipelineWorker> logger,
+    ControlPlane? control = null)
     : BackgroundService
 {
     private readonly ConcurrentDictionary<Guid, PipelineRun> runs = new();
 
-    public PipelineView View(PipelineDefinition definition) => RunFor(definition).View;
+    private readonly ConcurrentDictionary<Guid, PipelineView> remote = new();
+    private readonly HashSet<Guid> dispatched = [];
+    private long refreshed;
+    private volatile bool leader;
+    public bool IsLeader => leader;
+    public bool IsHealthy => Interlocked.Read(ref refreshed) is var stamp && stamp != 0
+        && Environment.TickCount64 - stamp < 15000;
+    public bool ReplicationHealthy => IsHealthy && catalog.All.All(p => !View(p).HasAlert);
 
-    public bool Queue(PipelineDefinition definition, PipelineAction action) => RunFor(definition).Queue(action);
+    public PipelineView View(PipelineDefinition definition)
+    {
+        if (!leader && control?.IsManaged == true && remote.TryGetValue(definition.Id, out var status)) return status;
+        var first = definition.Distributor is null ? null : catalog.All.FirstOrDefault(p =>
+            p.Distributor is not null && p.EffectiveStreamId == definition.EffectiveStreamId);
+        return LocalView(definition, first);
+    }
+
+    private PipelineView LocalView(PipelineDefinition definition, PipelineDefinition? first)
+    {
+        var local = RunFor(definition).View;
+        if (definition.Distributor is null) return local;
+        local = local with { CapacityBytes = options.Value.DistributorLimitMiB * 1024L * 1024 };
+        if (first is null || first.Id == definition.Id) return local;
+        var capture = RunFor(first).View;
+        return local with
+        {
+            CaptureError = capture.CaptureError, CaptureLag = capture.CaptureLag, CaptureHead = capture.CaptureHead,
+            CaptureOwner = capture.CaptureOwner, DistributedThrough = capture.DistributedThrough,
+            RetentionMargin = capture.RetentionMargin, DistributionLag = capture.DistributionLag,
+            BacklogBytes = capture.BacklogBytes ?? local.BacklogBytes,
+            Tables = local.Tables!.Select((table,index) => table with
+            {
+                MinimumLsn = capture.Tables![index].MinimumLsn ?? table.MinimumLsn
+            }).ToArray()
+        };
+    }
+
+    public async Task<bool> QueueAsync(PipelineDefinition definition, PipelineAction action, CancellationToken token)
+    {
+        if (!Enum.IsDefined(action) || View(definition).IsBusy) return false;
+        if (control?.IsManaged != true) return RunFor(definition).Queue(action);
+        if (!IsHealthy) return false;
+        await using var db = await control.OpenControlConnectionAsync(token);
+        return await ClusterRuntime.QueueAsync(db, definition.Id, action, catalog.NodeId, token);
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var workers = new Dictionary<Guid, Task>();
+        var workers = new Dictionary<(Guid Id, bool Capture), Task>();
+        CancellationTokenSource? active = null;
+        NpgsqlConnection? session = null;
+        long connectionVersion = 0;
+        async Task RelinquishAsync()
+        {
+            leader = false;
+            if (active is not null)
+            {
+                await active.CancelAsync();
+                try { await Task.WhenAll(workers.Values); }
+                catch (Exception e) { logger.LogInformation("Worker stopped ({Type}).", e.GetType().Name); }
+                active.Dispose();
+                active = null;
+                workers.Clear();
+                dispatched.Clear();
+                runs.Clear();
+            }
+            if (session is not null)
+            {
+                await session.DisposeAsync();
+                session = null;
+            }
+        }
+
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                foreach (var pipeline in catalog.All)
+                try
                 {
-                    if (!workers.ContainsKey(pipeline.Id))
+                    using var poll = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    poll.CancelAfter(TimeSpan.FromSeconds(10));
+                    await catalog.RefreshAsync(poll.Token);
+                    if (control?.IsManaged == true)
                     {
-                        workers.Add(pipeline.Id, WorkAsync(pipeline, stoppingToken));
+                        if (connectionVersion != control.ConnectionVersion)
+                        {
+                            await RelinquishAsync();
+                            connectionVersion = control.ConnectionVersion;
+                        }
+                        if (session is null)
+                        {
+                            session = await control.OpenControlConnectionAsync(poll.Token, dedicated: true);
+                            await ClusterRuntime.EnsureAsync(session, poll.Token);
+                        }
+                        if (leader && !control.AllowWork)
+                        {
+                            await RelinquishAsync();
+                            continue;
+                        }
+                        if (!leader && control.AllowWork && await ClusterRuntime.TryLeadAsync(session, poll.Token))
+                        {
+                            await ClusterRuntime.RecoverAsync(session, poll.Token);
+                            foreach (var id in await ClusterRuntime.InterruptedAsync(session, poll.Token))
+                            {
+                                if (catalog.Find(id) is { } interrupted)
+                                    RunFor(interrupted).SetActionError(ClusterRuntime.Interruption);
+                            }
+                            leader = true;
+                        }
+                        if (leader)
+                        {
+                            await ClusterRuntime.HeartbeatAsync(session, poll.Token);
+                            var definitions = catalog.All;
+                            var publishers = definitions.Where(p => p.Distributor is not null)
+                                .DistinctBy(p => p.EffectiveStreamId).ToDictionary(p => p.EffectiveStreamId);
+                            var updates = definitions.Select(p =>
+                            {
+                                // Completion and dispatch eligibility must be decided from the same view.
+                                var view = LocalView(p, publishers.GetValueOrDefault(p.EffectiveStreamId));
+                                return new ClusterRuntime.Update(p.Id, view, dispatched.Contains(p.Id) && !view.IsBusy);
+                            }).ToArray();
+                            var claims = await ClusterRuntime.PublishBatchAsync(session, catalog.NodeId, updates, poll.Token);
+                            foreach (var update in updates)
+                            {
+                                if (update.Completed) dispatched.Remove(update.Pipeline);
+                                if (claims.TryGetValue(update.Pipeline, out var action))
+                                {
+                                    if (!dispatched.Add(update.Pipeline) || !runs[update.Pipeline].Queue(action))
+                                        throw new ReplicationException("Unable to dispatch a claimed action. Recovering scheduler ownership.");
+                                }
+                            }
+                        }
+                        else
+                        {
+                            foreach (var (id, view) in await ClusterRuntime.ReadAsync(session, poll.Token))
+                                remote[id] = view;
+                        }
                     }
-                }
+                    else leader = control?.NeedsSetup != true;
 
+                    if (leader)
+                    {
+                        active ??= CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                        foreach (var pipeline in catalog.All)
+                            Supervise((pipeline.Id, false), pipeline, workers, active.Token);
+                        foreach (var pipeline in catalog.All.Where(p => p.Distributor is not null).DistinctBy(p => p.EffectiveStreamId))
+                            Supervise((pipeline.EffectiveStreamId, true), pipeline, workers, active.Token);
+                    }
+                    Interlocked.Exchange(ref refreshed, Environment.TickCount64);
+                }
+                catch (Exception error) when (!stoppingToken.IsCancellationRequested)
+                {
+                    Interlocked.Exchange(ref refreshed, 0);
+                    logger.LogWarning("Control database unavailable. Stopping workers ({Type}).", error.GetType().Name);
+                    await RelinquishAsync();
+                    await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken);
+                }
                 await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally { await RelinquishAsync(); }
+    }
+
+    private void Supervise((Guid Id, bool Capture) key, PipelineDefinition pipeline,
+        Dictionary<(Guid, bool), Task> workers, CancellationToken token)
+    {
+        if (workers.TryGetValue(key, out var old))
         {
-            await Task.WhenAll(workers.Values);
+            if (!old.IsCompleted) return;
+            logger.LogWarning("Restarting exited worker {Id} (capture={Capture}, failure={Type}).",
+                key.Id, key.Capture, old.Exception?.GetBaseException().GetType().Name ?? "none");
+        }
+        workers[key] = key.Capture ? CaptureLoopAsync(pipeline, token) : WorkAsync(pipeline, token);
+    }
+
+    private async Task CaptureLoopAsync(PipelineDefinition pipeline, CancellationToken token)
+    {
+        var run = RunFor(pipeline);
+        var failures = 0;
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                var backlog = await engine.CaptureAsync(pipeline, run, token);
+                failures = 0;
+                if (backlog) continue;
+            }
+            catch (Exception error) when (!token.IsCancellationRequested)
+            {
+                failures = Math.Min(5, failures + 1);
+                var message = ReplicationErrors.Describe(error);
+                run.SetCaptureError(message);
+                logger.LogWarning("Capture {Id} failed ({Type}). {Error}", pipeline.EffectiveStreamId, error.GetType().Name, message);
+            }
+            await Task.Delay(TimeSpan.FromSeconds(Math.Min(300, options.Value.PollSeconds * (1 << failures))), token);
         }
     }
 
@@ -202,7 +446,7 @@ public sealed class PipelineWorker(
         {
             while (!token.IsCancellationRequested)
             {
-                PipelineAction? action = run.Actions.TryRead(out var queued) ? queued : null;
+                var action = run.BeginAction();
                 bool backlog;
                 try
                 {

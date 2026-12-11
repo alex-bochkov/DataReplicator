@@ -8,7 +8,10 @@
         <h1>Replication pipelines</h1>
         <p class="muted">SQL Server CDC to PostgreSQL</p>
     </div>
-    <a class="button primary" asp-page="/Setup">Add pipeline</a>
+    @if (User.IsInRole("Admin"))
+    {
+        <a class="button primary" asp-page="/Setup">Add pipeline</a>
+    }
 </div>
 <section id="dashboard-status" data-refresh-url="@Url.Page("/Index", "Status")">
     <partial name="_DashboardRows" model="Model.Pipelines" />

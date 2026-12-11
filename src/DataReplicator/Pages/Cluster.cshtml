@@ -1,0 +1,34 @@
+@page
+@model ClusterModel
+@{
+    ViewData["Title"] = "Cluster";
+}
+<div class="page-heading">
+    <div>
+        <h1>Cluster nodes</h1>
+        <p class="muted">Manage which service nodes can run replication workers.</p>
+    </div>
+</div>
+@if (Model.Message is { } message)
+{
+    <p class="notice" role="status">@message</p>
+}
+@if (Model.Error is { } error)
+{
+    <p class="notice error" role="alert">@error</p>
+}
+@if (Model.Managed)
+{
+    <section id="cluster-status" data-refresh-url="@Url.Page("/Cluster", "Status")">
+        <partial name="_Nodes" model="Model" />
+    </section>
+    <section class="panel inset">
+        <h2>Join another node</h2>
+        <p>Install the service on another Windows server. Open its local dashboard, choose <strong>Join an existing catalog</strong> and enter this cluster's control database and administrator password.</p>
+        <p class="inset">A heartbeat within the last 20 seconds marks a node online. A heartbeat alone does not guarantee that replication is current. Review pipeline checkpoints and errors before a planned failover.</p>
+    </section>
+}
+else
+{
+    <p class="notice">This service runs with host-managed settings. Cluster membership requires a shared PostgreSQL control database.</p>
+}

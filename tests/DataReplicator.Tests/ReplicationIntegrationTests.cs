@@ -6,7 +6,7 @@ using Npgsql;
 
 namespace DataReplicator.Tests;
 
-public sealed class ReplicationIntegrationTests
+public sealed partial class ReplicationIntegrationTests
 {
     public static bool DatabasesConfigured =>
         !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DR_TEST_SQLSERVER"))
@@ -47,9 +47,7 @@ public sealed class ReplicationIntegrationTests
                 await source.OpenAsync(token);
                 await destination.OpenAsync(token);
                 await ExecuteAsync(source, "EXEC sys.sp_cdc_enable_db", token);
-                var setup = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "sql-server-marker.sql"), token);
-                await ExecuteAsync(source, setup, token);
-                await ExecuteAsync(source, $"""
+                await ExecuteAsync(source, """
                     CREATE TABLE dbo.Parent (Id int NOT NULL PRIMARY KEY, Label nvarchar(80) NULL);
                     CREATE TABLE dbo.Child (Id bigint NOT NULL PRIMARY KEY, ParentId int NOT NULL REFERENCES dbo.Parent(Id),
                         Payload varbinary(max) NULL, CreatedAt datetime2(6) NULL, Total decimal(16,4) NULL);
@@ -57,15 +55,11 @@ public sealed class ReplicationIntegrationTests
                         @role_name=N'data_replicator_cdc_reader', @supports_net_changes=0;
                     EXEC sys.sp_cdc_enable_table @source_schema=N'dbo', @source_name=N'Child',
                         @role_name=N'data_replicator_cdc_reader', @supports_net_changes=0;
-                    CREATE USER {Identifiers.Sql(login)} FOR LOGIN {Identifiers.Sql(login)};
-                    ALTER ROLE [data_replicator_cdc_reader] ADD MEMBER {Identifiers.Sql(login)};
-                    GRANT SELECT ON OBJECT::dbo.Parent TO [data_replicator_cdc_reader];
-                    GRANT SELECT ON OBJECT::dbo.Child TO [data_replicator_cdc_reader];
-                    GRANT SELECT ON OBJECT::cdc.dbo_Parent_CT TO [data_replicator_cdc_reader];
-                    GRANT SELECT ON OBJECT::cdc.dbo_Child_CT TO [data_replicator_cdc_reader];
                     INSERT INTO dbo.Parent VALUES (1, N'initial'), (2, N'key update');
                     INSERT INTO dbo.Child VALUES (1, 1, 0x010203, '2026-12-01T13:14:15.123456', 100.1250);
                     """, token);
+                await PrepareReadOnlyFixtureAsync(source, login, sourceReader.ConnectionString, token);
+                await using var workload = new BackgroundWorkload(sourceAdmin.ConnectionString, token);
                 await ExecuteAsync(destination, """
                     CREATE TABLE parent (id integer PRIMARY KEY, label text);
                     CREATE TABLE child (id bigint PRIMARY KEY, parent_id integer NOT NULL REFERENCES parent(id),
@@ -93,10 +87,11 @@ public sealed class ReplicationIntegrationTests
                 var target = new PostgresTarget(destination, definition.Id);
                 var sqlSource = new SqlServerSource(connections, definition.Source, options.Value);
                 var bound = await ReplicationEngine.BindAsync(definition, sqlSource, target, null, token);
-                await VerifySnapshotFenceAsync(source, sourceAdmin.ConnectionString, sqlSource, bound, token);
+                await VerifySnapshotFenceAsync(source, sqlSource, bound, token);
                 await engine.RunAsync(definition, run, PipelineAction.Initialize, token);
                 Assert.True(run.View.Phase == PipelinePhase.Streaming, run.View.ActionError ?? run.View.Error);
                 Assert.Equal(2L, await ScalarAsync(destination, "SELECT count(*) FROM parent", token));
+                Assert.Equal("after snapshot", await ScalarAsync(destination, "SELECT label FROM parent WHERE id = 1", token));
                 Assert.Equal("010203", await ScalarAsync(destination, "SELECT encode(payload, 'hex') FROM child WHERE id = 1", token));
                 var baseline = await target.ReadStateAsync(null, forUpdate: false, token);
                 Assert.NotNull(baseline.Checkpoint);
@@ -135,7 +130,10 @@ public sealed class ReplicationIntegrationTests
                 Assert.Equal(PipelinePhase.Retrying, run.View.Phase);
                 Assert.NotNull(run.View.FailedLsn);
                 Assert.Equal(0L, await ScalarAsync(destination, "SELECT count(*) FROM parent WHERE id = 4", token));
-                Assert.Equal(applied.Checkpoint, (await target.ReadStateAsync(null, forUpdate: false, token)).Checkpoint);
+                var failed = await target.ReadStateAsync(null, forUpdate: false, token);
+                Assert.NotNull(failed.Checkpoint);
+                Assert.NotNull(failed.FailedLsn);
+                Assert.True(failed.Checkpoint.Lsn >= applied.Checkpoint.Lsn && failed.Checkpoint.Lsn < failed.FailedLsn.Value);
 
                 await ExecuteAsync(destination, "DELETE FROM child WHERE id = 4", token);
                 var restarted = new PipelineRun(definition);
@@ -181,6 +179,7 @@ public sealed class ReplicationIntegrationTests
                 Assert.True(restarted.View.Phase == PipelinePhase.Streaming, restarted.View.ActionError);
                 Assert.Equal(2L, await ScalarAsync(destination, "SELECT count(*) FROM parent WHERE id IN (5,6)", token));
                 Assert.Equal("whole transaction", await ScalarAsync(destination, "SELECT label FROM parent WHERE id = 4", token));
+                await AssertNoSourceMarkersAsync(source, token);
             }
             finally
             {
@@ -197,48 +196,133 @@ public sealed class ReplicationIntegrationTests
         }
     }
 
+    private static async Task PrepareReadOnlyFixtureAsync(
+        SqlConnection admin, string login, string readerConnection, CancellationToken token)
+    {
+        // Activity represents an existing, unrelated workload. Only the test
+        // harness writes to it, and the application login cannot even read it.
+        await ExecuteAsync(admin, $"""
+            CREATE TABLE dbo.Activity (Id bigint IDENTITY PRIMARY KEY, EventTime datetime2 DEFAULT SYSUTCDATETIME());
+            EXEC sys.sp_cdc_enable_table @source_schema=N'dbo', @source_name=N'Activity',
+                @role_name=NULL, @supports_net_changes=0;
+            CREATE USER {Identifiers.Sql(login)} FOR LOGIN {Identifiers.Sql(login)};
+            ALTER ROLE [data_replicator_cdc_reader] ADD MEMBER {Identifiers.Sql(login)};
+            GRANT SELECT ON OBJECT::dbo.Parent TO [data_replicator_cdc_reader];
+            GRANT SELECT ON OBJECT::dbo.Child TO [data_replicator_cdc_reader];
+            GRANT SELECT ON OBJECT::cdc.dbo_Parent_CT TO [data_replicator_cdc_reader];
+            GRANT SELECT ON OBJECT::cdc.dbo_Child_CT TO [data_replicator_cdc_reader];
+            GRANT SELECT ON OBJECT::cdc.change_tables TO [data_replicator_cdc_reader];
+            GRANT SELECT ON OBJECT::cdc.captured_columns TO [data_replicator_cdc_reader];
+            GRANT SELECT ON OBJECT::cdc.ddl_history TO [data_replicator_cdc_reader];
+            GRANT SELECT ON OBJECT::cdc.lsn_time_mapping TO [data_replicator_cdc_reader];
+            DENY INSERT, UPDATE, DELETE, ALTER ON SCHEMA::dbo TO [data_replicator_cdc_reader];
+            DENY CREATE TABLE TO [data_replicator_cdc_reader];
+            """, token);
+        await using var reader = new SqlConnection(readerConnection);
+        await reader.OpenAsync(token);
+        await using var permissions = new SqlCommand("""
+            SELECT CASE WHEN HAS_PERMS_BY_NAME('dbo.Parent','OBJECT','SELECT') = 1
+                AND HAS_PERMS_BY_NAME('dbo.Parent','OBJECT','INSERT') = 0
+                AND HAS_PERMS_BY_NAME('dbo.Parent','OBJECT','UPDATE') = 0
+                AND HAS_PERMS_BY_NAME('dbo.Parent','OBJECT','DELETE') = 0
+                AND HAS_PERMS_BY_NAME('dbo.Parent','OBJECT','ALTER') = 0
+                AND HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','CREATE TABLE') = 0 THEN 1 ELSE 0 END
+            """, reader);
+        Assert.Equal(1, await permissions.ExecuteScalarAsync(token));
+        await AssertNoSourceMarkersAsync(admin, token);
+        await WaitForCaptureAsync(admin, 1, token);
+    }
+
+    private static async Task AssertNoSourceMarkersAsync(SqlConnection admin, CancellationToken token)
+    {
+        await using var command = new SqlCommand("""
+            SELECT CASE WHEN OBJECT_ID(N'dbo.DataReplicatorMarker') IS NULL
+                AND NOT EXISTS (SELECT 1 FROM cdc.change_tables
+                                WHERE capture_instance=N'dbo_DataReplicatorMarker')
+                THEN 1 ELSE 0 END
+            """, admin);
+        Assert.Equal(1, await command.ExecuteScalarAsync(token));
+    }
+
+    private sealed class BackgroundWorkload : IAsyncDisposable
+    {
+        private readonly CancellationTokenSource stopping;
+        private readonly Task workload;
+
+        public BackgroundWorkload(string connectionString, CancellationToken token)
+        {
+            stopping = CancellationTokenSource.CreateLinkedTokenSource(token);
+            workload = GenerateAsync(connectionString, stopping.Token);
+        }
+
+        private static async Task GenerateAsync(string connectionString, CancellationToken token)
+        {
+            await using var writer = new SqlConnection(connectionString);
+            await writer.OpenAsync(token);
+            while (!token.IsCancellationRequested)
+            {
+                await ExecuteAsync(writer, "INSERT INTO dbo.Activity DEFAULT VALUES", CancellationToken.None);
+                await Task.Delay(TimeSpan.FromSeconds(2), token);
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await stopping.CancelAsync();
+            try { await workload; }
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+            finally { stopping.Dispose(); }
+        }
+    }
+
     private static async Task VerifySnapshotFenceAsync(
-        SqlConnection admin, string adminConnectionString, SqlServerSource source, BoundPipeline pipeline, CancellationToken token)
+        SqlConnection admin, SqlServerSource source, BoundPipeline pipeline, CancellationToken token)
     {
         await using var writer = (SqlTransaction)await admin.BeginTransactionAsync(token);
-        await using (var command = new SqlCommand("UPDATE dbo.Parent SET Label = N'before marker' WHERE Id = 1", admin, writer))
+        await using (var command = new SqlCommand("UPDATE dbo.Parent SET Label = N'uncommitted' WHERE Id = 1", admin, writer))
         {
             await command.ExecuteNonQueryAsync(token);
         }
 
-        var openFence = source.StartFenceAsync(pipeline, token);
-        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
-        {
-            deadline.CancelAfter(TimeSpan.FromSeconds(4));
-            await using var observer = new SqlConnection(adminConnectionString);
-            await observer.OpenAsync(deadline.Token);
-            await using var blocked = new SqlCommand("""
-                SELECT COUNT(*) FROM sys.dm_tran_locks
-                WHERE resource_database_id = DB_ID() AND resource_type = 'OBJECT'
-                    AND resource_associated_entity_id = OBJECT_ID('dbo.Parent')
-                    AND request_status = 'WAIT' AND request_mode = 'X'
-                """, observer);
-            while (await blocked.ExecuteScalarAsync(deadline.Token) is 0)
-            {
-                await Task.Delay(100, deadline.Token);
-            }
-        }
-
-        await writer.CommitAsync(token);
-        await using var fence = await openFence;
-        var marker = await source.WaitForMarkerAsync(fence.Marker, token);
-        Assert.False(marker.Lsn.IsZero);
-        await ExecuteAsync(admin, "UPDATE dbo.Parent SET Label = N'after marker' WHERE Id = 1", token);
+        // The read-only snapshot must start with an open writer and stay stable
+        // as both the open transaction and a subsequent write commit.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        await using var fence = await source.StartFenceAsync(pipeline, deadline.Token);
+        await writer.CommitAsync(deadline.Token);
+        await ExecuteAsync(admin, "UPDATE dbo.Parent SET Label = N'after snapshot' WHERE Id = 1", deadline.Token);
         var parent = pipeline.Tables.Single(table => table.Source.Name == "Parent");
-        await using var snapshot = source.SnapshotQuery(fence, parent);
-        await using var rows = await snapshot.ExecuteReaderAsync(token);
-        var snapshotRows = new Dictionary<int, string?>();
-        while (await rows.ReadAsync(token))
+        await using (var snapshot = source.SnapshotQuery(fence, parent))
+        await using (var rows = await snapshot.ExecuteReaderAsync(deadline.Token))
         {
-            snapshotRows.Add(rows.GetInt32(0), rows.IsDBNull(1) ? null : rows.GetString(1));
+            var snapshotRows = new Dictionary<int, string?>();
+            while (await rows.ReadAsync(deadline.Token))
+            {
+                snapshotRows.Add(rows.GetInt32(0), rows.IsDBNull(1) ? null : rows.GetString(1));
+            }
+            Assert.Equal("initial", snapshotRows[1]);
         }
 
-        Assert.Equal("before marker", snapshotRows[1]);
+        // The new images must be available for overlap reconciliation even
+        // though neither write was visible in the anchored source snapshot.
+        using var captureDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        captureDeadline.CancelAfter(TimeSpan.FromSeconds(45));
+        await using var after = new SqlCommand("""
+            SELECT COUNT(*) FROM cdc.dbo_Parent_CT
+            WHERE Id=1 AND Label=N'after snapshot' AND __$operation IN (2,4)
+            """, admin);
+        while (await after.ExecuteScalarAsync(captureDeadline.Token) is 0)
+            await Task.Delay(200, captureDeadline.Token);
+
+        var upper = await source.WaitForUpperAsync(fence, token);
+        Assert.False(fence.Lower.Lsn.IsZero);
+        Assert.True(upper.Lsn > fence.Lower.Lsn);
+        Assert.True(upper.SourceTime > fence.AnchorTime.DateTime);
+        var replay = await source.ReadWindowAsync(pipeline, fence.Lower, upper.Lsn, token);
+        var labels = replay.Transactions.SelectMany(t => t.Changes)
+            .Where(c => c.TableIndex == parent.Index && c.Operation is ChangeOperation.Insert or ChangeOperation.AfterUpdate)
+            .Select(c => c.Values[1]);
+        Assert.Equal(new object?[] { "uncommitted", "after snapshot" }, labels);
     }
 
     private static async Task WaitForCaptureAsync(SqlConnection connection, int id, CancellationToken token)

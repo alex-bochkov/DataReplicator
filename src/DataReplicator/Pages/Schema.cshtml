@@ -1,0 +1,61 @@
+@page "{id:guid}"
+@model SchemaModel
+@{
+    ViewData["Title"] = "Source schema review";
+}
+<div class="page-heading">
+    <div>
+        <a class="back" asp-page="/Pipeline" asp-route-id="@Model.Definition.Id">Back to @Model.Definition.Name</a>
+        <h1>Source schema review</h1>
+        <p class="muted">Capture history for @Model.Definition.Source through @Model.Definition.Distributor, shared by all subscribers to this stream.</p>
+    </div>
+</div>
+<div class="panel checkpoints">
+    <div><span>Stream</span><code>@Model.Definition.EffectiveStreamId</code></div>
+    <div><span>Distributor checkpoint</span><code>@Display.Value(Model.Status.DistributedThrough)</code></div>
+    <div><span>Target</span><strong>@Model.Definition.Target</strong></div>
+    <div><span>Target checkpoint</span><code>@Display.Value(Model.Status.Checkpoint)</code></div>
+</div>
+@if (Model.Status.CaptureError is { } error)
+{
+    <p class="notice error" role="alert">Current capture error. @error</p>
+}
+<p class="notice">DataReplicator records changes that block capture. Review the source migration and every subscriber before changing a destination. Source DDL is never executed on PostgreSQL. A new snapshot replaces the mapped rows.</p>
+@if (Model.ReadError is { } readError)
+{
+    <p class="notice error" role="alert">@readError</p>
+}
+else if (Model.History.Count == 0)
+{
+    <p class="muted">No blocked schema changes have been recorded for this stream.</p>
+}
+else
+{
+    <h2>Plan recovery</h2>
+    <ul>
+        <li>Confirm that the source and existing CDC capture still expose all required columns. If a column is absent from CDC, this stream cannot replicate its changes.</li>
+        <li>For a changed capture schema or projection, prepare a new stream with compatible target tables and mappings. Validate the new snapshot before switching readers.</li>
+        <li>If the capture schema and projection are unchanged, review the DDL and its effect on each subscriber before approving replacement snapshots. Monitor CDC retention throughout recovery.</li>
+    </ul>
+    <p class="muted small">Showing the latest 20 distinct observations. Schema details reflect metadata visible at observation time. Each capture shows its earliest pending DDL when available. Historical entries remain after recovery.</p>
+    @foreach (var record in Model.History)
+    {
+        <h2>Observed <time datetime="@record.ObservedAt.ToString("O")">@record.ObservedAt.ToString("u")</time></h2>
+        <p class="inset">Last captured LSN <code>@record.After</code> &middot; First pending DDL LSN <code>@(record.DdlLsn ?? "Unavailable")</code></p>
+        <div class="table-panel">
+            <table>
+                <thead><tr><th>CDC capture</th><th>Observed change</th><th>Recommended action</th></tr></thead>
+                <tbody>
+                    @foreach (var finding in record.Findings)
+                    {
+                        <tr>
+                            <th scope="row"><code>@finding.Capture</code></th>
+                            <td>@finding.Change</td>
+                            <td>@finding.Action</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+}

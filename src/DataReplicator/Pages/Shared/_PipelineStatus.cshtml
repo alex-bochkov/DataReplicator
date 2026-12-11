@@ -11,6 +11,9 @@
     <div class="metric"><span>Status</span><strong class="status @Display.PhaseClass(status.Phase)">@Display.Phase(status.Phase)</strong></div>
     <div class="metric"><span>Capture head age</span><strong>@Display.Duration(status.CaptureLag)</strong></div>
     <div class="metric"><span>Apply lag</span><strong>@Display.Duration(status.ApplyLag)</strong></div>
+    <div class="metric"><span>CDC retention margin</span><strong>@Display.Duration(status.RetentionMargin)</strong>
+        <small>Checkpoint time above the latest CDC low watermark</small>
+    </div>
     <div class="metric"><span>Last applied</span>
         @if (status.AppliedAt is { } applied)
         {
@@ -23,13 +26,54 @@
     </div>
 </div>
 <div class="panel checkpoints">
-    <div><span>Applied checkpoint</span><code>@Display.Value(status.Checkpoint)</code></div>
     <div><span>SQL Server capture head</span><code>@Display.Value(status.CaptureHead)</code></div>
+    @if (Model.Pipeline.Distributor is not null)
+    {
+        <div><span>Distributor checkpoint</span><code>@Display.Value(status.DistributedThrough)</code></div>
+    }
+    <div><span>Applied checkpoint</span><code>@Display.Value(status.Checkpoint)</code></div>
     @if (status.FailedLsn is { } failed)
     {
         <div><span>Failed transaction</span><code>@failed</code></div>
     }
 </div>
+@if (Model.Pipeline.Distributor is not null)
+{
+    <h2>Distribution through @Model.Pipeline.Distributor</h2>
+    <div class="metrics">
+        <div class="metric"><span>Pending records</span><strong class="number">@(status.Backlog?.ToString("N0") ?? "-")</strong><small>Includes watermarks</small></div>
+        <div class="metric"><span>Stream data retained</span><strong class="number">@Display.Size(status.BacklogBytes)</strong><small>Limit of @Display.Size(status.CapacityBytes) across all subscribers</small></div>
+        <div class="metric"><span>Distributor lag</span><strong>@Display.Duration(status.DistributionLag)</strong><small>Behind the SQL Server CDC head</small></div>
+        <div class="metric"><span>Last capture</span>
+            @if (status.CapturedAt is { } captured)
+            {
+                <time datetime="@captured.ToString("O")">@captured.ToString("u")</time>
+            }
+            else
+            {
+                <strong>-</strong>
+            }
+        </div>
+        <div class="metric"><span>Capture worker</span><strong>@Display.Value(status.CaptureOwner)</strong></div>
+        <div class="metric"><span>Apply worker</span><strong>@Display.Value(status.ApplyOwner)</strong></div>
+    </div>
+    @if (status.CaptureError is { } captureError)
+    {
+        <p class="notice error" role="alert">Capture failed. @captureError</p>
+    }
+    @if (status.Paused)
+    {
+        <p class="notice">Delivery is paused. The distributor retains pending records for this target. Monitor stream capacity until delivery resumes.</p>
+    }
+}
+@if (status.CapacityWarning)
+{
+    <p class="notice error" role="alert">At least 80% of the distributor payload budget is in use. Check paused subscribers, available disk space and SQL Server retention.</p>
+}
+@if (status.RetentionWarning)
+{
+    <p class="notice error" role="alert">The capture checkpoint is less than 30 minutes above the latest CDC low watermark. Check capture and cleanup immediately.</p>
+}
 @if (status.PendingAction is { } action)
 {
     <p class="notice" role="status">@action requested</p>

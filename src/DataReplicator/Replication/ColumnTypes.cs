@@ -46,7 +46,9 @@ internal static class ColumnTypes
         return target.Type == "varchar" ? NpgsqlDbType.Varchar : type;
     }
 
-    public static object? Normalize(BoundColumn column, object value)
+    public static object? Normalize(BoundColumn column, object value) => Normalize(column.Source, value);
+
+    public static object? Normalize(SourceColumn column, object value)
     {
         if (value is DBNull)
         {
@@ -56,12 +58,12 @@ internal static class ColumnTypes
         return value switch
         {
             byte tiny => (short)tiny,
-            DateTime date when column.Type == NpgsqlDbType.Date => DateOnly.FromDateTime(date),
-            DateTime date when column.Type == NpgsqlDbType.Timestamp => DateTime.SpecifyKind(date, DateTimeKind.Unspecified),
+            DateTime date when column.Type == "date" => DateOnly.FromDateTime(date),
+            DateTime date when column.Type is "datetime2" or "datetime" or "smalldatetime" => DateTime.SpecifyKind(date, DateTimeKind.Unspecified),
             DateTimeOffset timestamp => timestamp.UtcDateTime,
             TimeSpan time => TimeOnly.FromTimeSpan(time),
             string valueText when valueText.Contains('\0') => throw new ReplicationException(
-                $"Column {column.Source.Name} contains a NUL character that PostgreSQL cannot store as text."),
+                $"Column {column.Name} contains a NUL character that PostgreSQL cannot store as text."),
             _ => value
         };
     }

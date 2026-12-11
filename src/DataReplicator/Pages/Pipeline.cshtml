@@ -11,8 +11,12 @@
     <div>
         <a class="back" asp-page="/Index">All pipelines</a>
         <h1>@Model.Definition.Name</h1>
-        <p class="muted">@Model.Definition.Source to @Model.Definition.Target</p>
+        <p class="muted">@Model.Definition.Source @(Model.Definition.Distributor is null ? "directly" : $"via {Model.Definition.Distributor}") to @Model.Definition.Target</p>
     </div>
+    @if (Model.Definition.Distributor is not null && User.IsInRole("Admin"))
+    {
+        <a class="button" asp-page="/Schema" asp-route-id="@Model.Definition.Id">Review source schema</a>
+    }
     <form method="post" class="inline-form">
         <button id="pause-control" type="submit" name="action" value="@(status.Paused ? "Resume" : "Pause")"
                 disabled="@(status.IsBusy || status.Paused && status.Phase == PipelinePhase.ReinitializationRequired)">
@@ -28,21 +32,28 @@
     <partial name="_PipelineStatus" model="live" />
 </section>
 <div class="action-grid">
-    <form method="post" class="panel stack">
-        <h2 id="snapshot-heading">@(status.Checkpoint is null ? "Initialize" : "Reinitialize")</h2>
-        <p>Copy a source snapshot, catch up staging, and replace the rows in every mapped destination table.</p>
-        <label class="check">
-            <input name="confirmed" value="true" type="checkbox" required />
-            Allow a brief write lock on the selected source tables and replacement of the mapped destination rows.
-        </label>
-        <button id="snapshot-control" type="submit" name="action" value="Initialize" disabled="@status.IsBusy">Start snapshot</button>
-    </form>
+    @if (User.IsInRole("Admin"))
+    {
+        <form method="post" class="panel stack">
+            <h2 id="snapshot-heading">@(status.Checkpoint is null ? "Initialize" : "Reinitialize")</h2>
+            <p>Copy a source snapshot, catch up staging, and replace the rows in every mapped destination table.</p>
+            <label class="check">
+                <input name="confirmed" value="true" type="checkbox" required />
+                Replace the mapped destination rows with the reconciled snapshot.
+            </label>
+            <button id="snapshot-control" type="submit" name="action" value="Initialize" disabled="@status.IsBusy">Start snapshot</button>
+        </form>
+    }
+    else if (status.Checkpoint is null || status.Phase == PipelinePhase.ReinitializationRequired)
+    {
+        <p class="notice">Ask an administrator to initialize the destination with a snapshot.</p>
+    }
     <form method="post" class="panel stack">
         <h2>Validate rows</h2>
-        <p>Align both databases at a CDC marker and compare every mapped row.</p>
+        <p>Compare all mapped rows at a verified CDC position using a read-only source snapshot.</p>
         <label class="check">
             <input name="confirmed" value="true" type="checkbox" required />
-            Allow a brief write lock on the selected source tables.
+            Allow a full read of the mapped source tables and a comparison with the target.
         </label>
         <button id="validation-control" type="submit" name="action" value="Validate" disabled="@validateDisabled">Run validation</button>
     </form>
