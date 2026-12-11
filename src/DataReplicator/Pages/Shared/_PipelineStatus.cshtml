@@ -1,0 +1,84 @@
+@model DashboardRow
+@{
+    var status = Model.Status;
+}
+<div hidden data-control-state
+     data-paused="@status.Paused.ToString().ToLowerInvariant()"
+     data-busy="@status.IsBusy.ToString().ToLowerInvariant()"
+     data-initialized="@((status.Checkpoint is not null).ToString().ToLowerInvariant())"
+     data-reinitialize="@((status.Phase == PipelinePhase.ReinitializationRequired).ToString().ToLowerInvariant())"></div>
+<div class="metrics">
+    <div class="metric"><span>Status</span><strong class="status @Display.PhaseClass(status.Phase)">@Display.Phase(status.Phase)</strong></div>
+    <div class="metric"><span>Capture head age</span><strong>@Display.Duration(status.CaptureLag)</strong></div>
+    <div class="metric"><span>Apply lag</span><strong>@Display.Duration(status.ApplyLag)</strong></div>
+    <div class="metric"><span>Last applied</span>
+        @if (status.AppliedAt is { } applied)
+        {
+            <time datetime="@applied.ToString("O")">@applied.ToString("u")</time>
+        }
+        else
+        {
+            <strong>-</strong>
+        }
+    </div>
+</div>
+<div class="panel checkpoints">
+    <div><span>Applied checkpoint</span><code>@Display.Value(status.Checkpoint)</code></div>
+    <div><span>SQL Server capture head</span><code>@Display.Value(status.CaptureHead)</code></div>
+    @if (status.FailedLsn is { } failed)
+    {
+        <div><span>Failed transaction</span><code>@failed</code></div>
+    }
+</div>
+@if (status.PendingAction is { } action)
+{
+    <p class="notice" role="status">@action requested</p>
+}
+@if (status.Detail is { } detail)
+{
+    <p class="notice">@detail</p>
+}
+@if ((status.ActionError ?? status.Error) is { } error && error != status.Detail)
+{
+    <p class="notice error" role="alert">@error</p>
+}
+<h2>Mapped tables</h2>
+<div class="table-panel">
+    <table>
+        <thead><tr><th>CDC capture</th><th>PostgreSQL table</th><th>Snapshot rows copied</th><th>Changes in window</th><th>Oldest CDC LSN</th><th>Last applied LSN</th><th>Validation</th></tr></thead>
+        <tbody>
+            @for (var index = 0; index < Model.Pipeline.Tables.Length; index++)
+            {
+                var mapping = Model.Pipeline.Tables[index];
+                var progress = status.Tables![index];
+                <tr>
+                    <th scope="row"><code>@mapping.CaptureInstance</code></th>
+                    <td>@mapping.TargetName</td>
+                    <td class="number">@(progress.Copied?.ToString("N0") ?? "-")</td>
+                    <td class="number">@(progress.Pending?.ToString("N0") ?? "-")</td>
+                    <td><code>@Display.Value(progress.MinimumLsn)</code></td>
+                    <td><code>@Display.Value(progress.LastAppliedLsn)</code></td>
+                    <td>
+                        @if (progress.Validation is { } validation)
+                        {
+                            <span class="status @(validation.Matches ? "healthy" : "failing")">@(validation.Matches ? "Match" : "Mismatch")</span>
+                            <small>@validation.SourceRows.ToString("N0") source / @validation.TargetRows.ToString("N0") target</small>
+                            @if (!validation.Matches)
+                            {
+                                <small>@validation.MissingRows.ToString("N0") missing / @validation.ExtraRows.ToString("N0") extra</small>
+                            }
+                        }
+                        else
+                        {
+                            <span>-</span>
+                        }
+                    </td>
+                </tr>
+            }
+        </tbody>
+    </table>
+</div>
+@if (status.ValidatedAt is { } validated)
+{
+    <p class="muted small">Validated <time datetime="@validated.ToString("O")">@validated.ToString("u")</time></p>
+}

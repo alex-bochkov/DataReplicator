@@ -1,0 +1,29 @@
+@model DashboardRow[]
+@if (Model.Length == 0)
+{
+    <div class="panel">
+        <h2>No pipelines configured</h2>
+        <p>Choose a SQL Server source and PostgreSQL destination to set up the first pipeline.</p>
+    </div>
+}
+else
+{
+    <div class="table-panel">
+        <table>
+            <thead><tr><th>Pipeline</th><th>Source</th><th>Destination</th><th>Status</th><th>Apply lag</th><th>Checkpoint</th></tr></thead>
+            <tbody>
+                @foreach (var row in Model)
+                {
+                    <tr>
+                        <th scope="row"><a asp-page="/Pipeline" asp-route-id="@row.Pipeline.Id">@row.Pipeline.Name</a></th>
+                        <td>@row.Pipeline.Source</td>
+                        <td>@row.Pipeline.Target</td>
+                        <td><span class="status @Display.PhaseClass(row.Status.Phase)">@Display.Phase(row.Status.Phase)</span></td>
+                        <td>@Display.Duration(row.Status.ApplyLag)</td>
+                        <td><code>@Display.Value(row.Status.Checkpoint)</code></td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}

@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DataReplicator/DataReplicator.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DataReplicator.Tests/DataReplicator.Tests.csproj" />
+  </Folder>
+</Solution>
