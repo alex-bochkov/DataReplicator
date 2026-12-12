@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Text.Json.Serialization;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
@@ -254,13 +255,25 @@ public sealed class DatabaseConnections(IOptions<ReplicationOptions> options) : 
     {
         try
         {
+            // Npgsql 10 saved Multiplexing=False in node profiles. Version 11
+            // rejects both multiplexing settings, even when disabled. Parse
+            // whole keys so quoted values containing semicolons stay intact.
+            if (connectionString.Contains("Multiplexing", StringComparison.OrdinalIgnoreCase)
+                || connectionString.Contains("Coalescing", StringComparison.OrdinalIgnoreCase))
+            {
+                var legacy = new DbConnectionStringBuilder { ConnectionString = connectionString };
+                legacy.Remove("Multiplexing");
+                legacy.Remove("Write Coalescing Buffer Threshold Bytes");
+                legacy.Remove("WriteCoalescingBufferThresholdBytes");
+                connectionString = legacy.ConnectionString;
+            }
+
             var builder = new NpgsqlConnectionStringBuilder(connectionString)
             {
                 ApplicationName = "DataReplicator",
                 CommandTimeout = seconds,
                 IncludeErrorDetail = false,
                 Enlist = false,
-                Multiplexing = false,
                 NoResetOnClose = false
             };
             if (string.IsNullOrWhiteSpace(builder.Database) || string.IsNullOrWhiteSpace(builder.Host))

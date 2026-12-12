@@ -42,7 +42,14 @@ public sealed class RuntimeIntegrationTests
             Assert.Equal(PipelineAction.Pause, await ClusterRuntime.PublishAsync(db, other, node, view, false, token));
             Assert.Equal("0x1", (await ClusterRuntime.ReadAsync(standby, token))[pipeline].Checkpoint);
             await db.CloseAsync();
-            Assert.True(await ClusterRuntime.TryLeadAsync(standby, token));
+            // CloseAsync can finish before PostgreSQL processes the disconnect
+            // and releases the session lock. Poll as the standby worker does.
+            using (var takeover = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                takeover.CancelAfter(TimeSpan.FromSeconds(5));
+                while (!await ClusterRuntime.TryLeadAsync(standby, takeover.Token))
+                    await Task.Delay(25, takeover.Token);
+            }
             await ClusterRuntime.HeartbeatAsync(standby, token);
             await ClusterRuntime.RecoverAsync(standby, token);
             Assert.Null(await ClusterRuntime.PublishAsync(standby, pipeline, node, view, false, token));

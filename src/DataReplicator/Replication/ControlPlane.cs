@@ -237,10 +237,9 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
         var access = node ?? throw new ReplicationException("This operation requires a shared control database.");
         // Session advisory locks must be released on disconnect, including when no other
         // connection would check out and reset a pooled physical session.
-        var connection = dedicated
-            ? new NpgsqlConnectionStringBuilder(access.Connection) { Pooling = false }.ConnectionString
-            : access.Connection;
-        var db = new NpgsqlConnection(connection);
+        var connection = DatabaseConnections.Postgres(access.Connection, 15);
+        if (dedicated) connection.Pooling = false;
+        var db = new NpgsqlConnection(connection.ConnectionString);
         try
         {
             await db.OpenAsync(token);
