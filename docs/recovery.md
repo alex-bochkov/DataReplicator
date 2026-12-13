@@ -8,9 +8,11 @@ Check the active and standby nodes in **Cluster**. Poll the following endpoints 
 | --- | --- | --- |
 | `/health/live` | 200 while Kestrel is responding | Check service startup, Windows recovery events and service profile. |
 | `/health/ready` | 200 after configuration with a recent control refresh | Check local setup, protected node state, control database connectivity and catalog identity. |
-| `/health/replication` | 200 with a ready node and no current pipeline alerts | Inspect pipeline status, errors, validation results, retention and capacity. Paused or uninitialized pipelines can be intentional. |
+| `/health/replication` | 200 with a ready node and no current pipeline alerts | Inspect pipeline status, errors, validation results, retention and capacity. A prolonged pause can open an incident. Review worker progress and open alerts. |
 
-The dashboard shows SQL Server head age, distributor lag, apply lag and the latest low watermark of each capture. Times use the SQL Server clock. An idle database can have an older head. Retention margin is the time difference between a checkpoint and the newest mapped low watermark. It is an estimate of stored history and does not predict the next cleanup time. The dashboard warns when this margin is under 30 minutes and the relevant lag is at least one minute. It flags a stream using at least 80% of its payload budget. Configure external paging and disk, WAL, CDC Agent and database monitoring separately.
+Open **Alerts** for active incidents, delivery results and recovery history. Administrators configure **Alert policies** and **Notifications** in the browser. The service can report a stopped peer while a surviving node has control database access. Keep independent external checks for a complete outage. Monitor disk capacity, WAL, SQL Server Agent and database availability separately.
+
+Open a pipeline for the reader and apply heartbeats, checkpoints and CDC scan health. An idle database can have an older capture head. Check scan progress and pending work before treating head age as a stall. See the [monitoring guide](monitoring.md) for threshold defaults, notification delivery and unknown outcomes.
 
 ## Recovery procedures
 

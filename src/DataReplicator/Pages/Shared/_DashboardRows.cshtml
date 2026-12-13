@@ -18,7 +18,7 @@ else
 {
     <div class="table-panel">
         <table>
-            <thead><tr><th>Pipeline</th><th>Source</th><th>Distributor</th><th>Target</th><th>Status</th><th>Capture head age</th><th>Pending records</th><th>Apply lag</th><th>Applied LSN</th></tr></thead>
+            <thead><tr><th>Pipeline</th><th>Source</th><th>Distributor</th><th>Target</th><th>Status</th><th>Capture head age</th><th>Pending records</th><th>Apply lag</th><th>End-to-end</th><th>Applied LSN</th></tr></thead>
             <tbody>
                 @foreach (var row in Model)
                 {
@@ -34,27 +34,20 @@ else
                         </td>
                         <td>@row.Pipeline.Target</td>
                         <td>
-                            <span class="status @Display.PhaseClass(row.Status.Phase)">@Display.Phase(row.Status.Phase)</span>
-                            @if (row.Status.CapacityWarning)
-                            {
-                                <span class="status failing">Capacity above 80%</span>
-                            }
-                            @if (row.Status.RetentionWarning)
-                            {
-                                <span class="status failing">Low CDC margin</span>
-                            }
+                            <span class="status @(row.Status.HasAlert ? "failing" : Display.PhaseClass(row.Status.Phase))">@Display.Phase(row.Status.Phase)</span>
                             @if (row.Status.CaptureError is not null)
                             {
-                                <span class="status failing">Capture failed</span>
+                                <small>Capture failed</small>
                             }
-                            @if (row.Status.Tables?.Any(t => t.Validation?.Matches == false) == true)
+                            @foreach (var warning in row.Status.Warnings ?? [])
                             {
-                                <span class="status failing">Validation mismatch</span>
+                                <small><a asp-page="/Alerts">@warning</a></small>
                             }
                         </td>
                         <td>@Display.Duration(row.Status.CaptureLag)</td>
                         <td class="number">@(row.Status.Backlog?.ToString("N0") ?? "-")</td>
                         <td>@Display.Duration(row.Status.ApplyLag)</td>
+                        <td>@Display.Duration(row.Status.EndToEndLag)</td>
                         <td><code>@Display.Value(row.Status.Checkpoint)</code></td>
                     </tr>
                 }

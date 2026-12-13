@@ -2,8 +2,19 @@ using Npgsql;
 
 namespace DataReplicator.Replication;
 
+internal sealed class DistributorUnavailableException() : ReplicationException("Cannot connect to the PostgreSQL distributor.");
+
 public sealed partial class ReplicationEngine
 {
+    private async Task<NpgsqlConnection> OpenDistributorAsync(string name, CancellationToken token)
+    {
+        try { return await connections.Distributor(name).OpenConnectionAsync(token); }
+        catch (Exception error) when (!token.IsCancellationRequested && error is NpgsqlException or TimeoutException)
+        {
+            throw new DistributorUnavailableException();
+        }
+    }
+
     // Names may differ even if DNS aliases point to the same server.
     private static async Task CheckSeparateAsync(NpgsqlConnection distributor, NpgsqlConnection target, CancellationToken token)
     {
@@ -18,17 +29,26 @@ public sealed partial class ReplicationEngine
             throw new ReplicationException("Use separate databases for the distributor and destination.");
     }
 
-    internal async Task<bool> CaptureAsync(PipelineDefinition pipeline, PipelineRun run, CancellationToken token)
+    internal async Task<bool> CaptureAsync(PipelineDefinition pipeline, PipelineRun run, CancellationToken token,
+        bool fromReader = true)
     {
         var options = settings.Value;
-        await using var db = await connections.Distributor(pipeline.Distributor!).OpenConnectionAsync(token);
+        await using var db = await OpenDistributorAsync(pipeline.Distributor!, token);
         var store = new PostgresDistributor(db, pipeline);
         await store.EnsureAsync(token);
         await using var tx = await db.BeginTransactionAsync(token);
-        if (!await store.LockAsync(false, token)) return false;
+        if (!await store.LockAsync(false, token))
+        {
+            if (fromReader) run.ReaderWaiting(blocked: true);
+            return false;
+        }
         var state = await store.ReadAsync(token);
-        if (state is null) return false; // First subscriber still awaiting its snapshot.
-        run.SetStream(state);
+        if (state is null) // First subscriber still awaiting its snapshot.
+        {
+            if (fromReader) run.ReaderWaiting(blocked: false);
+            return false;
+        }
+        run.SetStream(state, fromReader);
         var freed = await store.PruneAsync(options.RetentionHours, token);
         if (freed > 0)
         {
@@ -57,9 +77,10 @@ public sealed partial class ReplicationEngine
             await tx.CommitAsync(token);
             return true;
         }
+        if (fromReader) run.BeatReader();
         await store.PublishAsync(state, window, options.DistributorLimitMiB * 1024L * 1024, token);
         await tx.CommitAsync(token);
-        run.SetCaptured(plan, window);
+        run.SetCaptured(plan, window, state.Captured, fromReader);
         return window.Through.Lsn < window.Head.Lsn;
     }
 
@@ -75,7 +96,7 @@ public sealed partial class ReplicationEngine
     private async Task<bool> SubscribeAsync(PipelineDefinition definition, PostgresTarget target, PipelineState state,
         PipelineRun run, PipelineAction? action, CancellationToken token)
     {
-        await using var db = await connections.Distributor(definition.Distributor!).OpenConnectionAsync(token);
+        await using var db = await OpenDistributorAsync(definition.Distributor!, token);
         var store = new PostgresDistributor(db, definition);
         var checkpoint = state.Checkpoint!;
         var stream = await CheckSubscriberAsync(store, checkpoint, token);
@@ -124,7 +145,7 @@ public sealed partial class ReplicationEngine
         var definition = bound.Definition;
         while (true)
         {
-            await using (var db = await connections.Distributor(definition.Distributor!).OpenConnectionAsync(timeout.Token))
+            await using (var db = await OpenDistributorAsync(definition.Distributor!, timeout.Token))
             {
                 var store = new PostgresDistributor(db, definition);
                 var stream = await CheckSubscriberAsync(store, checkpoint, timeout.Token);
@@ -134,7 +155,9 @@ public sealed partial class ReplicationEngine
                     return;
                 }
             }
-            if (!await CaptureAsync(definition, run, timeout.Token)) await Task.Delay(100, timeout.Token);
+            // Validation assists the publisher, but is not a heartbeat from it.
+            run.BeatApply();
+            if (!await CaptureAsync(definition, run, timeout.Token, fromReader: false)) await Task.Delay(100, timeout.Token);
         }
     }
 

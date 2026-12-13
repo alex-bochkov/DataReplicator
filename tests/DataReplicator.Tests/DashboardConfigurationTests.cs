@@ -12,6 +12,8 @@ public sealed class DashboardConfigurationTests
     [Theory]
     [InlineData(typeof(ConnectionsModel))]
     [InlineData(typeof(SettingsModel))]
+    [InlineData(typeof(AlertPoliciesModel))]
+    [InlineData(typeof(NotificationsModel))]
     [InlineData(typeof(ClusterModel))]
     [InlineData(typeof(SetupModel))]
     public void OnlyAdministratorsConfigureReplication(Type page)

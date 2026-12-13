@@ -78,7 +78,7 @@ public sealed partial class ReplicationEngine(
 
                 if (state.Checkpoint is null && state.ReinitializeReason is null && pipeline.Distributor is { } distributor)
                 {
-                    await using var db = await connections.Distributor(distributor).OpenConnectionAsync(token);
+                    await using var db = await OpenDistributorAsync(distributor, token);
                     var store = new PostgresDistributor(db, pipeline);
                     await store.EnsureAsync(token);
                     if ((await store.ReadAsync(token))?.Snapshot is not null)
@@ -187,7 +187,7 @@ public sealed partial class ReplicationEngine(
         await target.PublishAsync(bound, previous, checkpoint, counts, transaction, token);
         if (definition.Distributor is { } distributor)
         {
-            await using var db = await connections.Distributor(distributor).OpenConnectionAsync(token);
+            await using var db = await OpenDistributorAsync(distributor, token);
             await CheckSeparateAsync(db, target.Connection, token);
             var store = new PostgresDistributor(db, definition);
             var selected = definition.Tables.Select(t => t.CaptureInstance).ToHashSet();
@@ -201,13 +201,14 @@ public sealed partial class ReplicationEngine(
         {
             await transaction.CommitAsync(token);
         }
+        run.ClearFailure();
         run.SetState(await target.ReadStateAsync(null, forUpdate: false, token));
     }
 
     // A consistent source snapshot can already include some changes above
     // the asynchronous CDC low point. Converge a private keyed copy to the
     // verified upper point. Live writes retain their strict row-count checks.
-    private static async Task<(long[] Counts, SnapshotBoundary Range)> StageAsync(
+    private async Task<(long[] Counts, SnapshotBoundary Range)> StageAsync(
         BoundPipeline bound, SqlServerSource source, PostgresTarget target, NpgsqlTransaction transaction,
         SqlServerSource.SourceFence fence, Position? validationHead, PipelineRun run, CancellationToken token)
     {
@@ -219,12 +220,14 @@ public sealed partial class ReplicationEngine(
             counts[table.Index] = await target.CopyAsync(select, table, rows =>
             {
                 if (validationHead is null) run.SetCopied(table, rows);
+                else run.BeatApply();
             }, token);
             await target.KeyStageAsync(table, transaction, token);
+            run.BeatApply();
         }
         if (validationHead is null)
             run.SetPhase(PipelinePhase.CatchingUp, "Reconciling the source snapshot with the CDC timeline.");
-        var upper = validationHead ?? await source.WaitForUpperAsync(fence, token);
+        var upper = validationHead ?? await WaitForMarkerAsync(source, fence, run, token);
         var through = fence.Lower;
         while (through.Lsn < upper.Lsn)
         {
@@ -233,7 +236,10 @@ public sealed partial class ReplicationEngine(
                 throw new ReplicationException("CDC no longer covers the snapshot boundary. The staged copy was discarded.");
             if (validationHead is null) run.SetWindow(bound, window, showPending: false);
             foreach (var changes in window.Transactions)
+            {
                 await target.ReconcileStageAsync(bound, changes, counts, transaction, token);
+                run.BeatApply();
+            }
             through = window.Through;
         }
         if (through != upper)
@@ -242,8 +248,19 @@ public sealed partial class ReplicationEngine(
         {
             if (await target.CountAsync(table.StageSql, transaction, token) != counts[table.Index])
                 throw new ReplicationException($"Staging row counts did not reconcile for {table.Mapping.TargetName}.");
+            run.BeatApply();
         }
         return (counts, new SnapshotBoundary(fence.Lower, upper, fence.AnchorTime));
+    }
+
+    private async Task<Position> WaitForMarkerAsync(SqlServerSource source, SqlServerSource.SourceFence fence,
+        PipelineRun run, CancellationToken token)
+    {
+        // A quiet database can legitimately take several minutes to advance.
+        // The source enforces the same deadline on its read-only polling loop.
+        run.BeatApply(TimeSpan.FromSeconds(settings.Value.MarkerTimeoutSeconds));
+        try { return await source.WaitForUpperAsync(fence, token); }
+        finally { run.BeatApply(); }
     }
 
     private async Task ValidateAsync(BoundPipeline bound, SqlServerSource source, PostgresTarget target,
@@ -251,13 +268,13 @@ public sealed partial class ReplicationEngine(
     {
         run.SetPhase(PipelinePhase.Validating, "Aligning both databases at a validation marker.");
         await using var fence = await source.StartFenceAsync(bound, token);
-        var marker = await source.WaitForUpperAsync(fence, token);
+        var marker = await WaitForMarkerAsync(source, fence, run, token);
         if (marker.Lsn < checkpoint.Lsn)
             throw new ReinitializationRequiredException("Validation marker precedes the target checkpoint.");
         if (bound.Definition.Distributor is not null)
         {
             await AlignSubscriberAsync(bound, target, checkpoint, marker, run, token);
-            await using var db = await connections.Distributor(bound.Definition.Distributor).OpenConnectionAsync(token);
+            await using var db = await OpenDistributorAsync(bound.Definition.Distributor, token);
             var store = new PostgresDistributor(db, bound.Definition);
             await store.EnsureAsync(token);
             await store.RecordMarkerAsync("validation", new SnapshotBoundary(fence.Lower, marker, fence.AnchorTime), token);

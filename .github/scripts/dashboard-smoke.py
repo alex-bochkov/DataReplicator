@@ -133,6 +133,8 @@ class PipelineProbe:
         review_link = re.search(r'href="(/Schema/[a-f0-9-]+)"', page, re.I)
         check(review_link, "Missing schema review link")
         self.review_url = review_link.group(1)
+        check("Worker activity" in page and ("Scan age" in page or "Waiting for the first read-only CDC check" in page),
+              "Missing pipeline worker and native CDC diagnostics")
         result = node.post(link.group(1), {"action": "Initialize", "confirmed": "true"}, page)
         check("Action queued" in result, "Snapshot request was rejected")
         # Only the disposable fixture writer generates ordinary activity in a
@@ -172,6 +174,17 @@ class PipelineProbe:
         check(self.query("SELECT count(*) FROM data_replicator_distributor.schema_reviews "
                          "WHERE ddl_lsn IS NOT NULL AND after_lsn < ddl_lsn", self.name) == "1",
               "Expected a single pending DDL observation with its prior checkpoint")
+        wait_for(lambda: "Capture integrity" in node.request("/Alerts"), "Missing immediate schema incident")
+        node.request("/health/replication", status=503)
+        page = node.request("/Alerts")
+        incident = re.search(r'name="id" value="([a-f0-9-]+)"', page, re.I)
+        check(incident, "Missing alert actions")
+        for operation, minutes, result in (("acknowledge", 0, "Alert acknowledged"),
+                                           ("snooze", 15, "Notifications snoozed"),
+                                           ("snooze", 0, "Notifications resumed")):
+            check(result in node.post("/Alerts", {"operation": operation, "id": incident[1], "minutes": minutes}),
+                  "Incident action failed")
+        print("Verified immediate schema incident, unhealthy replication, acknowledgement and snooze")
         print("Verified schema review in the dashboard and preserved delivery checkpoint after source DDL")
 
     def update(self, label):
@@ -362,6 +375,45 @@ def verify_configuration(node, connection):
     check("Manage connections" in node.request("/Setup"), "Pipeline setup unavailable")
     print("Verified browser configuration, credential replacement, removal and settings validation")
 
+    wait_for(lambda: "No active alerts" in node.request("/Alerts?handler=Status"),
+             "The incident store did not initialize")
+    node.request("/Alerts", {}, status=400)
+    policy_page = node.request("/AlertPolicies")
+    policy = {re.search(r'name="(Policy[^"]+)"', tag)[1]: re.search(r'value="([0-9]+)"', tag)[1]
+              for tag in re.findall(r'<input[^>]+name="Policy[^>]+>', policy_page)}
+    check(len(policy) == 33, "Missing policy fields")
+    check("validation-summary-errors" in node.post("/AlertPolicies", {**policy, "Policy.Retention.Warning": 1}),
+          "Inverted retention policy accepted")
+    policy.update({"Policy.SustainSeconds": 1, "Policy.RecoverySeconds": 2, "Policy.TargetLag.Warning": 59,
+                   "Policy.Application.Warning": 12, "Policy.Application.Critical": 20})
+    check("Alert policies saved" in node.post("/AlertPolicies", policy), "Valid policy rejected")
+    print("Verified shared alert configuration, threshold validation and incident history")
+
+    # This site has no pipelines yet. Save settings without invoking either test-send button.
+    node.request("/Notifications", {}, status=400)
+    password, endpoint_key, bearer = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    fields = {"Input.EmailEnabled": "true", "Input.SmtpHost": "smtp.invalid", "Input.SmtpPort": 587,
+              "Input.SmtpUser": "sender", "Input.EmailFrom": "from@example.invalid",
+              "Input.EmailTo": "to@example.invalid", "Input.WebhookEnabled": "true"}
+    secrets = {"Input.SmtpPassword": password, "Input.WebhookToken": bearer,
+               "Input.WebhookUrl": "https://receiver.invalid/" + endpoint_key}
+
+    def notifications(data):
+        page = node.post("/Notifications", data)
+        check(all(secret not in page for secret in (password, endpoint_key, bearer)), "Notification secret echoed")
+        return page
+
+    check("validation-summary-errors" in notifications({**fields, **secrets, "Input.SmtpPort": 0}),
+          "Accepted invalid SMTP port")
+    check("Notification settings saved" in notifications({**fields, **secrets}), "Could not save notifications")
+    check("Notification settings saved" in notifications(fields), "Blank fields did not retain credentials")
+    check("validation-summary-errors" in notifications({**fields, "Input.SmtpHost": "new.invalid"}),
+          "Credentials followed changed SMTP host")
+    cleared = notifications({"Input.EmailEnabled": "false", "Input.WebhookEnabled": "false"})
+    check("Notification settings saved" in cleared and "Send test" not in cleared, "Channels stayed enabled")
+    check("validation-summary-errors" in notifications(fields), "Disabled channels retained credentials")
+    print("Verified notification setup, secret handling and channel removal")
+
 
 def verify_failover(first, second, pipeline):
     def state(node):
@@ -369,6 +421,7 @@ def verify_failover(first, second, pipeline):
 
     wait_for(lambda: "2 of 2" in state(second) and "2 of 2" in state(first), "Both nodes must report heartbeats")
     check('value="5000"' in second.request("/Settings"), "The standby did not inherit the shared settings")
+    check('value="59"' in second.request("/AlertPolicies"), "Standby did not load alert thresholds")
     check("Active" in state(first) and "Not active" in state(second), "Unexpected initial leadership")
     local = re.search(r"This node.*?<code>([0-9a-f-]+)</code>", state(first), re.S)
     check(local, "Missing local node identity")
@@ -383,6 +436,7 @@ def verify_failover(first, second, pipeline):
         pipeline.verify("standby")
         pipeline.write_ledger()
     # Terminate only the disposable leader. No graceful release of its worker session.
+    retiring = re.search(r"This node.*?<code>([0-9a-f-]+)</code>", state(second), re.S)[1]
     second.proc.kill()
     second.proc.wait(timeout=10)
     wait_for(lambda: "Active" in state(first), "The survivor did not take over after abrupt worker loss")
@@ -391,7 +445,16 @@ def verify_failover(first, second, pipeline):
         pipeline.update("recovered")
         pipeline.verify_ledger("recovered")
         print("Verified 128 committed ledger rows, excluded a rollback, and verified delivery after leader termination")
-    print("Verified shared settings, two heartbeats, planned failover and recovery after leader termination")
+    rule = "Service heartbeat " + retiring.replace("-", "")
+    wait_for(lambda: rule in first.request("/Alerts?handler=Status").split("Recovery history")[0],
+             "Missing service incident after abrupt leader loss", timeout=40)
+    first.request("/health/replication", status=503)
+    check("participation disabled" in first.post("/Cluster", {"id": retiring, "confirmed": "true", "enabled": "false"}),
+          "Could not retire failed test node")
+    wait_for(lambda: rule in first.request("/Alerts?handler=Status").split("Recovery history")[-1],
+             "Disabled test node did not move to incident history")
+    check(first.request("/Alerts").count(rule) == 1, "Failover duplicated a service incident")
+    print("Verified shared settings, two heartbeats, planned failover, service alert and confirmed recovery")
 
 
 def verify_access(first, admin, operator, connection, pipeline):
@@ -399,7 +462,8 @@ def verify_access(first, admin, operator, connection, pipeline):
     check("Replication pipelines" in first.post("/Login", {"Password": operator}, login), "Operator sign-in failed")
     if pipeline:
         first.request(pipeline.review_url, status=403)
-    for page in ("/Connections", "/Settings", "/Cluster", "/Setup"):
+    check("Replication alerts" in first.request("/Alerts"), "Operator cannot access incidents")
+    for page in ("/Connections", "/Settings", "/Cluster", "/Setup", "/Notifications", "/AlertPolicies"):
         first.request(page, status=403)
     first.stop()
     first.start()

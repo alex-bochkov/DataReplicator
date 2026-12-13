@@ -30,8 +30,13 @@ builder.Services.AddSingleton<IOptions<ReplicationOptions>>(services => services
 builder.Services.AddSingleton<PipelineCatalog>();
 builder.Services.AddSingleton<DatabaseConnections>();
 builder.Services.AddSingleton<ReplicationEngine>();
+builder.Services.AddSingleton<CdcHealthMonitor>();
+builder.Services.AddSingleton<NotificationSender>();
+builder.Services.AddSingleton<AlertStore>();
 builder.Services.AddSingleton<PipelineWorker>();
 builder.Services.AddHostedService(services => services.GetRequiredService<PipelineWorker>());
+builder.Services.AddHostedService<AlertMonitor>();
+builder.Services.AddHostedService<NotificationDispatcher>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(options =>
     {
@@ -72,7 +77,7 @@ builder.Services.AddRateLimiter(options =>
 builder.Services.AddRazorPages(options =>
 {
     options.Conventions.AuthorizeFolder("/");
-    foreach (var page in new[] { "/Setup", "/Connections", "/Settings", "/Cluster" })
+    foreach (var page in new[] { "/Setup", "/Connections", "/Settings", "/Cluster", "/AlertPolicies", "/Notifications" })
         options.Conventions.AuthorizePage(page, "Administration");
 });
 

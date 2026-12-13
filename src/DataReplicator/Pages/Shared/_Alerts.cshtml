@@ -1,0 +1,113 @@
+@model AlertsModel
+@if (Model.ReadError is { } error)
+{
+    <p class="notice error" role="alert">Unable to load alerts. @error</p>
+}
+else if (Model.Managed)
+{
+    var now = DateTime.UtcNow;
+    var critical = Model.Active.Count(i => i.Severity == "Critical");
+    <div class="metrics">
+        <div class="metric"><span>Alert engine</span><strong class="status @(Model.Healthy ? "healthy" : "failing")">@(Model.Healthy ? "Healthy" : "Degraded")</strong></div>
+        <div class="metric"><span>Critical</span><strong class="number">@critical</strong></div>
+        <div class="metric"><span>Warning</span><strong class="number">@(Model.Active.Count - critical)</strong></div>
+        <div class="metric"><span>Notification channels</span><strong>@((Model.Email, Model.Webhook) switch
+        {
+            (true, true) => "Email and webhook",
+            (true, false) => "Email",
+            (false, true) => "Webhook",
+            _ => "Off"
+        })</strong></div>
+    </div>
+    @if (!Model.Healthy)
+    {
+        <p class="notice error" role="alert">Alert evaluation may be delayed. Check the active worker and the control database.</p>
+    }
+    @foreach (var open in new[] { true, false })
+    {
+        var incidents = open ? Model.Active : Model.History;
+        <h2>@(open ? "Active alerts" : "Recovery history")</h2>
+        @if (incidents.Count == 0)
+        {
+            <p class="panel muted">@(open ? "No active alerts recorded." : "No recoveries recorded.")</p>
+            continue;
+        }
+        <p class="muted small inset">@(open
+            ? "Acknowledge to stop reminders while keeping escalation and recovery notifications. Snooze to delay unsent notifications for this incident while monitoring continues."
+            : "Showing up to 100 recent recoveries.")</p>
+        <div class="table-panel">
+            <table aria-label="@(open ? "Active alerts" : "Recovery history")">
+                <thead><tr><th>Pipeline</th><th>Peak severity</th><th>Rule and details</th><th>Opened</th><th>Recent deliveries</th><th>@(open ? "Actions" : "Recovered")</th></tr></thead>
+                <tbody>
+                    @foreach (var incident in incidents)
+                    {
+                        <tr>
+                            <th scope="row">
+                                @if (incident.PipelineId == Guid.Empty)
+                                {
+                                    @incident.Pipeline
+                                }
+                                else
+                                {
+                                    <a asp-page="/Pipeline" asp-route-id="@incident.PipelineId">@incident.Pipeline</a>
+                                }
+                            </th>
+                            <td><span class="status @(incident.Severity == "Critical" ? "failing" : "alert-warning")">@incident.Severity</span></td>
+                            <td class="alert-detail">
+                                <strong>@incident.Rule</strong>
+                                <small>@incident.Detail</small>
+                            </td>
+                            <td data-label="Opened">
+                                <time datetime="@incident.OpenedUtc.ToString("O")">@incident.OpenedUtc.ToString("u")</time>
+                                @if (incident.AcknowledgedUtc is { } acknowledged)
+                                {
+                                    <small>Acknowledged <time datetime="@acknowledged.ToString("O")">@acknowledged.ToString("u")</time></small>
+                                }
+                            </td>
+                            <td data-label="Recent deliveries">
+                                @incident.Delivery
+                                @if (open && incident.SnoozedUntilUtc is { } until && until > now)
+                                {
+                                    <small>Snoozed until <time datetime="@until.ToString("O")">@until.ToString("u")</time></small>
+                                }
+                            </td>
+                            <td data-label="@(open ? null : "Recovered")">
+                                @if (incident.ClosedUtc is { } closed)
+                                {
+                                    <time datetime="@closed.ToString("O")">@closed.ToString("u")</time>
+                                }
+                                else
+                                {
+                                    <form method="post" asp-page="/Alerts" class="stack alert-actions">
+                                        <input type="hidden" name="id" value="@incident.Id" />
+                                        @if (incident.AcknowledgedUtc is null)
+                                        {
+                                            <button name="operation" value="acknowledge">Acknowledge</button>
+                                        }
+                                        @if (incident.SnoozedUntilUtc > now)
+                                        {
+                                            <input type="hidden" name="minutes" value="0" />
+                                            <button name="operation" value="snooze">Resume notifications</button>
+                                        }
+                                        else
+                                        {
+                                            <div>
+                                                <select name="minutes" aria-label="Snooze duration for @incident.Pipeline, @incident.Rule">
+                                                    <option value="15">15 min</option>
+                                                    <option value="60">1 hour</option>
+                                                    <option value="240">4 hours</option>
+                                                    <option value="1440">24 hours</option>
+                                                </select>
+                                                <button name="operation" value="snooze">Snooze</button>
+                                            </div>
+                                        }
+                                    </form>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+}

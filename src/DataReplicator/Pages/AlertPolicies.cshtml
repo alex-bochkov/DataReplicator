@@ -1,0 +1,73 @@
+@page
+@model AlertPoliciesModel
+@{
+    ViewData["Title"] = "Alert policies";
+}
+<div class="page-heading">
+    <div>
+        <a class="back" asp-page="/Alerts">Replication alerts</a>
+        <h1>Alert policies</h1>
+        <p class="muted">These thresholds apply across the site. Integrity failures such as validation mismatches trigger immediate critical alerts.</p>
+    </div>
+</div>
+@if (Model.Message is { } message)
+{
+    <p class="notice" role="status">@message</p>
+}
+@if (!Model.Managed)
+{
+    <p class="notice">This installation uses host-managed settings. Current policies are read-only.</p>
+}
+<form method="post" class="stack">
+    <div asp-validation-summary="All" class="errors" role="alert"></div>
+    <fieldset class="panel mapping stack" disabled="@(!Model.Managed)">
+        <legend>Incident timing</legend>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="Policy.SustainSeconds">Breach duration (seconds)</label>
+                <input asp-for="Policy.SustainSeconds" type="number" min="0" max="3600" required />
+                <small>Applies to lag, capacity, retention and CDC probe failures. Time and retry limits already account for persistence.</small>
+            </div>
+            <div class="stack">
+                <label asp-for="Policy.RecoverySeconds">Recovery duration (seconds)</label>
+                <input asp-for="Policy.RecoverySeconds" type="number" min="1" max="3600" required />
+                <small>How long readings must stay healthy before the alert closes.</small>
+            </div>
+            <div class="stack">
+                <label asp-for="Policy.ReminderMinutes">Reminder interval (minutes)</label>
+                <input asp-for="Policy.ReminderMinutes" type="number" min="0" max="10080" required />
+                <small>Acknowledging an incident stops its reminders. Set zero to turn reminders off.</small>
+            </div>
+        </div>
+    </fieldset>
+    <fieldset class="panel mapping stack" disabled="@(!Model.Managed)">
+        <legend>Severity thresholds</legend>
+        <p>Set critical above warning for all rules except CDC retention margin. For that rule, set critical below warning.</p>
+        <div class="table-panel">
+            <table class="alert-thresholds">
+                <thead><tr><th>Signal</th><th>Unit</th><th>Warning</th><th>Critical</th></tr></thead>
+                <tbody>
+                    @foreach (var row in Model.Rows)
+                    {
+                        <tr>
+                            <th scope="row">@row.Label<small>@row.Hint</small></th>
+                            <td>@row.Unit</td>
+                            <td data-label="Warning">
+                                <input type="number" name="Policy.@(row.Key).Warning" value="@row.Limits.Warning"
+                                       min="1" max="@row.Maximum" aria-label="@row.Label warning (@row.Unit)" required />
+                            </td>
+                            <td data-label="Critical">
+                                <input type="number" name="Policy.@(row.Key).Critical" value="@row.Limits.Critical"
+                                       min="1" max="@row.Maximum" aria-label="@row.Label critical (@row.Unit)" required />
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </fieldset>
+    @if (Model.Managed)
+    {
+        <button type="submit" class="primary">Save alert policies</button>
+    }
+</form>
