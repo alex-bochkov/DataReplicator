@@ -49,6 +49,10 @@ public sealed partial class ReplicationEngine
             return false;
         }
         run.SetStream(state, fromReader);
+        var limit = options.DistributorLimitMiB * 1024L * 1024;
+        var (ceiling, required) = run.Budget.ReadLimit(state.Captured.Lsn, limit - state.Bytes);
+        var forecast = fromReader ? await run.Capacity.ObserveAsync(db, pipeline.EffectiveStreamId,
+            state.Bytes, limit, options.RetentionHours, required, token) : null;
         var freed = await store.PruneAsync(options.RetentionHours, token);
         if (freed > 0)
         {
@@ -56,13 +60,17 @@ public sealed partial class ReplicationEngine
             await tx.CommitAsync(token);
             return true;
         }
+        // Publish a wait only after we've checked for eligible cleanup.
+        if (forecast is not null) run.SetForecast(forecast);
+        else if (ceiling == state.Captured.Lsn)
+            throw new ReplicationException("Validation cannot reach its marker while the distributor is out of capacity.");
 
         var plan = CapturePlan.Create(pipeline, state.Schema);
         var source = Source(pipeline.Source);
         CdcWindow window;
         try
         {
-            window = await source.ReadWindowAsync(plan, state.Captured, null, token);
+            window = await source.ReadWindowAsync(plan, state.Captured, ceiling, token);
         }
         catch (ReinitializationRequiredException)
         {
@@ -78,10 +86,22 @@ public sealed partial class ReplicationEngine
             return true;
         }
         if (fromReader) run.BeatReader();
-        await store.PublishAsync(state, window, options.DistributorLimitMiB * 1024L * 1024, token);
+        try
+        {
+            await store.PublishAsync(state, window, limit, token);
+        }
+        catch (DistributorCapacityException quota)
+        {
+            // Disposal rolls back every statement in this attempt. Start a new
+            // locked pass to read a smaller window or wait for eligible cleanup.
+            if (run.Budget.Reject(state.Captured.Lsn, window, quota)) return true;
+            if (forecast is null) throw;
+            run.SetForecast(forecast with { RequiredBytes = quota.RequiredBytes });
+            return false;
+        }
         await tx.CommitAsync(token);
         run.SetCaptured(plan, window, state.Captured, fromReader);
-        return window.Through.Lsn < window.Head.Lsn;
+        return ceiling != state.Captured.Lsn && window.Through.Lsn < window.Head.Lsn;
     }
 
     private static async Task<StreamState> CheckSubscriberAsync(PostgresDistributor store, Position checkpoint, CancellationToken token)

@@ -242,7 +242,7 @@ internal sealed partial class PostgresDistributor(NpgsqlConnection db, PipelineD
             var payload = TransactionCodec.Encode(item);
             total += payload.Length;
             if (stream.Bytes + total > capacity)
-                throw new ReplicationException("Distributor payload limit reached. Recover subscribers or increase capacity. Check SQL Server CDC retention.");
+                throw new DistributorCapacityException(payload.Length, count);
             if (buffered > 0 && buffered + payload.Length > PageBytes)
             {
                 await FlushAsync(pending, token);

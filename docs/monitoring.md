@@ -28,12 +28,14 @@ The shared catalog protects channel settings with the same encryption as databas
 | End-to-end lag | 2 min | 10 min |
 | Continuous distributor backlog | 5 min | 15 min |
 | Retained payload as a share of the stream limit | 80% | 95% |
+| Estimated time to distributor capacity | 4 h or less | 1 h or less |
 | CDC retention margin while at least a minute behind | 2 h or less | 30 min or less |
 
 - The active node evaluates conditions about every five seconds. Time-based availability and retry rules already have a persistence period. Other performance thresholds and probe errors must persist for 15 seconds by default. Integrity failures, CDC disabled and validation mismatches open critical incidents on detection.
 - Source monitoring uses a read-only sweep every 15 seconds. Each source alias and shared capture stream has a representative pipeline. A failed distributor connection opens one incident per alias. Subscriber checkpoints and target failures are independent.
 - Idle polls and scheduled backoff count as expected waits. An old capture head on a quiet database does not by itself imply a stall. Snapshot and validation operations have separate limits. Normal target lag and backlog rules apply during streaming. A paused subscriber still pins retained data.
 - Target lag measures source commit times at the target input and at the applied checkpoint. Direct delivery uses SQL Server as the input. Distributed delivery uses the distributed checkpoint. The end-to-end estimate adds distributor lag and native capture latency when measured. A stage alert suppresses an equal or lower combined alert. The estimate is limited by the available samples and is not a transaction-level latency trace.
+- Each stream has one [capacity incident](distributor-capacity.md) at the higher of its percentage and time-to-capacity severity. A minimum retention projection above budget also raises a warning. Waiting for space raises an immediate critical incident, even if one large transaction blocked capture below the normal usage threshold.
 - The retention margin compares the captured or applied checkpoint time with the newest low watermark among the mapped tables. It measures history already stored. Keep monitoring SQL Server cleanup and disk usage separately.
 
 ## Respond to an incident

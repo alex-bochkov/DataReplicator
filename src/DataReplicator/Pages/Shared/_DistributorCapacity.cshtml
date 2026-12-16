@@ -1,0 +1,90 @@
+@model CapacityForecast
+@inject PipelineCatalog Catalog
+@{
+    var forecast = Model;
+    var pins = forecast.Pins;
+    var state = forecast.Blocked ? "Waiting for space" : forecast.Throttled ? "Throttled" : "Normal";
+    var remaining = forecast.UntilFull is { } eta ? Display.Duration(eta)
+        : forecast.NetPerSecond is null ? "Sampling" : forecast.NetPerSecond <= 0 ? "No growth" : "Beyond range";
+    static string Rate(double? rate) => rate is null ? "Sampling"
+        : (rate < 0 ? "-" : "") + Display.Size((long)Math.Round(Math.Abs(rate.Value))) + "/s";
+}
+<h3>Stream capacity</h3>
+<div class="metrics">
+    <div class="metric"><span>Capture rate control</span>
+        <strong>@state</strong><small>@Display.Size(forecast.Free) free in the payload budget</small>
+    </div>
+    <div class="metric"><span>Time to capacity</span><strong>@remaining</strong>
+        <small>@Display.Size(forecast.Used) of @Display.Size(forecast.Limit) used</small>
+    </div>
+    <div class="metric"><span>Payload intake</span><strong>@Rate(forecast.IngressPerSecond)</strong>
+        <small>Measured over @Display.Duration(forecast.SampleDuration)</small>
+    </div>
+    <div class="metric"><span>Net growth</span><strong>@Rate(forecast.NetPerSecond)</strong><small>Includes cleanup</small></div>
+    <div class="metric"><span>Minimum retention</span><strong>@Display.Size(forecast.RetentionBytes)</strong>
+        <small>Estimated for @forecast.RetentionHours hours at recent intake</small>
+    </div>
+    <div class="metric"><span>24-hour target outage</span><strong>@Display.Size(forecast.OutageBytes)</strong>
+        <small>Current payload plus 24 hours of intake without cleanup</small>
+    </div>
+</div>
+@if (forecast.Blocked)
+{
+    <p class="notice error" role="alert">
+        Capture is waiting for space. Delivery and safe cleanup continue.
+        @if (forecast.RequiredBytes is { } required)
+        {
+            <text>The next record needs @Display.Size(required).</text>
+            @if (required > forecast.Limit)
+            {
+                <text>This record exceeds the entire budget. Increase stream capacity to continue.</text>
+            }
+        }
+        Check SQL Server CDC retention now. Capture retries automatically.
+    </p>
+}
+@if (forecast.RetentionRisk)
+{
+    <p class="notice error">Even if all targets stay current, the estimated minimum retention exceeds the configured budget. Review stream capacity and the retention requirement.</p>
+}
+@if (forecast.OldestEligibleUtc is { } eligible)
+{
+    <p class="notice">
+        The oldest record meets the minimum age at <time datetime="@eligible.ToString("O")">@eligible.ToString("u")</time>.
+        @if (pins.Enabled == 0)
+        {
+            <text>No enabled subscriber can authorize cleanup.</text>
+        }
+        else if (pins.Blocked > 0)
+        {
+            <text>@pins.Blocked of @pins.Enabled enabled subscribers still need to acknowledge it.</text>
+            @foreach (var id in pins.Subscribers)
+            {
+                @if (Catalog.Find(id) is { } target)
+                {
+                    <a asp-page="/Pipeline" asp-route-id="@id">@target.Name</a>
+                }
+                else
+                {
+                    <code>@id</code>
+                }
+            }
+            @if (pins.Blocked > pins.Subscribers.Length)
+            {
+                <text>and @(pins.Blocked - pins.Subscribers.Length) more.</text>
+            }
+        }
+        else
+        {
+            <text>All enabled subscribers have acknowledged it.</text>
+        }
+        <small>Checked <time datetime="@pins.CheckedUtc.ToString("O")">@pins.CheckedUtc.ToString("u")</time></small>
+    </p>
+}
+<p class="muted small">Estimated from committed payload through <time datetime="@forecast.MeasuredUtc.ToString("O")">@forecast.MeasuredUtc.ToString("u")</time>.
+    Rates need 30 seconds of samples and can fall during backpressure. Monitor PostgreSQL disk, indexes and WAL separately.
+    @if (User.IsInRole("Admin"))
+    {
+        <a asp-page="/Settings">Review limits</a>
+    }
+</p>

@@ -60,6 +60,10 @@
         <div class="metric"><span>Capture worker</span><strong>@Display.Value(status.CaptureOwner)</strong></div>
         <div class="metric"><span>Apply worker</span><strong>@Display.Value(status.ApplyOwner)</strong></div>
     </div>
+    @if (status.Forecast is { } forecast)
+    {
+        <partial name="_DistributorCapacity" model="forecast" />
+    }
     @if (status.CaptureError is { } captureError)
     {
         <p class="notice error" role="alert">Capture failed. @captureError</p>

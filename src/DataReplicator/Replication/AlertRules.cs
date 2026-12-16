@@ -69,7 +69,7 @@ internal static class AlertRules
 
         if (streamOwner && pipeline.Distributor is not null)
         {
-            Worker("Reader", view.Reader, false, view.CaptureError is null);
+            Worker("Reader", view.Reader, false, view.CaptureError is null && view.Forecast?.Blocked != true);
             if (view.Reader is not null)
             {
                 Add("Capture integrity", view.CaptureIntegrityFailure ? "Critical" : null,
@@ -78,11 +78,34 @@ internal static class AlertRules
                     Failure("Reader failure", view.CaptureError is not null, view.ReaderRetries,
                         "Check source and distributor connectivity, capacity and capture status.");
             }
-            if (view.CapacityBytes is > 0 && view.BacklogBytes is { } bytes)
+            if (!view.ReaderDistributorOffline && view.CapacityBytes is > 0 && view.BacklogBytes is { } bytes)
             {
                 var percent = 100d * bytes / view.CapacityBytes.Value;
-                Add("Distributor capacity", policy.Capacity.Level(percent),
-                    $"Retained payload consumes {percent:N1}% of the stream budget. Check slow or paused subscribers.");
+                var level = policy.Capacity.Level(percent);
+                var detail = $"Retained payload consumes {percent:N1}% of the stream budget.";
+                var forecast = view.Forecast;
+                if (forecast?.Blocked == true)
+                {
+                    level = "Critical";
+                    detail += " Capture is waiting for space. Check SQL Server CDC retention now.";
+                }
+                else if (forecast?.UntilFull is { } remaining)
+                {
+                    var projected = policy.TimeToCapacity.Level(remaining.TotalSeconds, descending: true);
+                    if (projected == "Critical" || level is null) level = projected;
+                    detail += $" Estimated time to capacity is {remaining.TotalMinutes:N1} minutes.";
+                }
+                if (forecast?.RetentionRisk == true)
+                {
+                    level ??= "Warning";
+                    detail += $" At recent intake, {forecast.RetentionHours} hours of retention exceeds the budget.";
+                }
+                if (forecast?.Pins.Blocked > 0)
+                    detail += $" Subscribers holding the oldest record: {forecast.Pins.Blocked}.";
+                // Keep a single incident per stream. A new owner warming up its
+                // rate history cannot establish recovery from a prior forecast.
+                if (level is not null || forecast is null || forecast.NetPerSecond.HasValue)
+                    Add("Distributor capacity", level, detail, immediate: forecast?.Blocked == true);
             }
             if (view.CaptureError is null)
                 Measure("Distributor lag", view.DistributionLag, policy.CaptureLag);

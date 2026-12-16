@@ -159,7 +159,9 @@ public sealed class RuntimeIntegrationTests
                 await first.PublishAsync(state, window, quota, token);
                 await tx.CommitAsync(token);
             }
-            await Assert.ThrowsAsync<ReplicationException>(() => PublishAsync(30));
+            var quota = await Assert.ThrowsAsync<DistributorCapacityException>(() => PublishAsync(30));
+            Assert.Equal(26, quota.RequiredBytes);
+            Assert.Equal(1, quota.FittingRecords);
             Assert.Equal(start, (await first.ReadAsync(token))!.Captured);
             await PublishAsync(1000);
             var full = (await first.ReadAsync(token))!;

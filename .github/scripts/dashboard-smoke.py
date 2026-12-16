@@ -159,7 +159,9 @@ class PipelineProbe:
         wait_for(lambda: self.query("SELECT count(*) FROM data_replicator_distributor.markers "
                                     "WHERE kind='snapshot' AND upper_lsn > lower_lsn", self.name) == "1",
                  "The distributor must record one completed snapshot interval")
-        print("Verified SELECT-only SQL Server discovery, snapshot publication and PostgreSQL distributor marker")
+        wait_for(lambda: "Capture rate control" in node.request(link.group(1) + "?handler=Status"),
+                 "Missing distributor capacity forecast after snapshot")
+        print("Verified SELECT-only SQL Server discovery, snapshot publication, capacity forecast and distributor marker")
 
     def verify_recovery(self, node):
         def idle():
@@ -410,7 +412,9 @@ def verify_configuration(node, connection):
     policy_page = node.request("/AlertPolicies")
     policy = {re.search(r'name="(Policy[^"]+)"', tag)[1]: re.search(r'value="([0-9]+)"', tag)[1]
               for tag in re.findall(r'<input[^>]+name="Policy[^>]+>', policy_page)}
-    check(len(policy) == 33, "Missing policy fields")
+    check(len(policy) == 35, "Missing policy fields")
+    check("validation-summary-errors" in node.post("/AlertPolicies", {**policy, "Policy.TimeToCapacity.Warning": 1}),
+          "Inverted time-to-capacity policy accepted")
     check("validation-summary-errors" in node.post("/AlertPolicies", {**policy, "Policy.Retention.Warning": 1}),
           "Inverted retention policy accepted")
     policy.update({"Policy.SustainSeconds": 1, "Policy.RecoverySeconds": 2, "Policy.TargetLag.Warning": 59,

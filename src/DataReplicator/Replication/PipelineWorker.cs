@@ -47,6 +47,7 @@ public sealed record PipelineView(
     TimeSpan? RetentionMargin = null, TimeSpan? DistributionLag = null, long? CapacityBytes = null)
 {
     public CdcHealth? Cdc { get; init; }
+    public CapacityForecast? Forecast { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string[]? Warnings { get; init; }
     public WorkerPulse? Reader { get; init; }
@@ -62,7 +63,8 @@ public sealed record PipelineView(
     public TimeSpan? EndToEndLag => ApplyLag + (DistributionLag ?? TimeSpan.Zero)
         + (Cdc?.CaptureLatency ?? TimeSpan.Zero);
 
-    public bool CapacityWarning => CapacityBytes is > 0 && BacklogBytes >= CapacityBytes * 0.8;
+    public bool CapacityWarning => Forecast is { Blocked: true } or { RetentionRisk: true }
+        || CapacityBytes is > 0 && BacklogBytes >= CapacityBytes * 0.8;
     public bool RetentionWarning => RetentionMargin is { TotalMinutes: < 30 } &&
         (DistributionLag ?? ApplyLag) is { TotalMinutes: >= 1 };
     public bool HasAlert => CaptureError is not null || Error is not null
@@ -89,6 +91,10 @@ internal sealed class PipelineRun(PipelineDefinition definition, TimeProvider? c
     public PipelineView View => Volatile.Read(ref view);
     public bool HasPending => actions.Reader.TryPeek(out _);
     public ChannelReader<PipelineAction> Actions => actions.Reader;
+
+    public StreamBudget Budget { get; } = new();
+    public CapacityTracker Capacity { get; } = new(clock ?? TimeProvider.System);
+    public void SetForecast(CapacityForecast forecast) => Update(current => current with { Forecast = forecast });
 
     public void BeatReader(TimeSpan? wait = null) => Update(current => current with
     {
@@ -407,7 +413,7 @@ public sealed class PipelineWorker(
             CaptureError = capture.CaptureError, CaptureLag = capture.CaptureLag, CaptureHead = capture.CaptureHead,
             CaptureOwner = capture.CaptureOwner, DistributedThrough = capture.DistributedThrough,
             RetentionMargin = capture.RetentionMargin, DistributionLag = capture.DistributionLag,
-            BacklogBytes = capture.BacklogBytes ?? local.BacklogBytes,
+            BacklogBytes = capture.BacklogBytes ?? local.BacklogBytes, Forecast = capture.Forecast,
             Tables = local.Tables!.Select((table,index) => table with
             {
                 MinimumLsn = capture.Tables![index].MinimumLsn ?? table.MinimumLsn
@@ -569,8 +575,16 @@ public sealed class PipelineWorker(
             run.BeatReader();
             try
             {
+                var prior = run.View.DistributedThrough;
                 var backlog = await engine.CaptureAsync(pipeline, run, token);
-                if (backlog) continue;
+                if (backlog)
+                {
+                    // Give delivery more time near the cap, outside all DB locks.
+                    // Never slow cleanup passes or a retry of a smaller prefix.
+                    if (run.View.Forecast?.Throttled == true && prior != run.View.DistributedThrough)
+                        await Task.Delay(100, token);
+                    continue;
+                }
             }
             catch (Exception error) when (!token.IsCancellationRequested)
             {
@@ -578,6 +592,8 @@ public sealed class PipelineWorker(
                 logger.LogWarning("Capture {Id} failed ({Type}). {Error}", pipeline.EffectiveStreamId, error.GetType().Name, run.View.CaptureError);
             }
             var wait = PollDelay(run.View.ReaderRetries);
+            if (run.View.Forecast?.Blocked == true && wait.TotalSeconds < 5)
+                wait = TimeSpan.FromSeconds(5);
             run.BeatReader(wait);
             await Task.Delay(wait, token);
         }

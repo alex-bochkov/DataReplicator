@@ -65,7 +65,13 @@
             <div class="stack">
                 <label asp-for="DistributorLimitMiB">Stream capacity (MiB)</label>
                 <input asp-for="DistributorLimitMiB" type="number" min="1" max="1048576" required />
-                <small>At capacity, capture pauses. Allow room for the longest target outage and keep sufficient CDC history on SQL Server.</small>
+                <small>Capture slows at 95% and waits when the next record cannot fit. Size for both minimum retention and the longest target outage.</small>
+                @if (Model.RetentionHours > 0 && Model.DistributorLimitMiB > 0)
+                {
+                    <small>At these limits, minimum age alone allows at most
+                        @Display.Size((long)(Model.DistributorLimitMiB * 1048576d / (Model.RetentionHours * 3600d)))/s
+                        of sustained payload per stream, before any safety margin.</small>
+                }
             </div>
         </div>
     </fieldset>

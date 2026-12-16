@@ -31,7 +31,8 @@ public sealed class AlertPoliciesModel(ControlPlane control) : PageModel
         new(nameof(Policy.EndToEndLag), Policy.EndToEndLag, "End-to-end lag", "Total delay from source to target."),
         new(nameof(Policy.Backlog), Policy.Backlog, "Backlog age", "Time with pending work."),
         new(nameof(Policy.Retention), Policy.Retention, "CDC retention margin", "History below the checkpoint, checked when capture is at least one minute behind."),
-        new(nameof(Policy.Capacity), Policy.Capacity, "Distributor capacity", "Share of the stream's payload budget in use.", "Percent", 100)
+        new(nameof(Policy.Capacity), Policy.Capacity, "Distributor capacity", "Share of the stream's payload budget in use.", "Percent", 100),
+        new(nameof(Policy.TimeToCapacity), Policy.TimeToCapacity, "Time to capacity", "Estimated time until net stream growth fills the payload budget. Lower is more urgent.")
     ];
 
     public void OnGet() => Policy = control.Value.Alerts;

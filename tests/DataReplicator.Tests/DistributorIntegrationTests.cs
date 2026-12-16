@@ -279,6 +279,7 @@ public sealed partial class ReplicationIntegrationTests
         Assert.True(gap.Phase is PipelinePhase.Retrying or PipelinePhase.ReinitializationRequired);
         Assert.True(await LsnAsync(b, applied) < corrupt);
         Assert.Equal(0L, await ScalarAsync(b, "SELECT count(*) FROM parent WHERE id IN (3, 4)", token));
+        await VerifyBackpressureAsync(source, queue, p, publish.Value, token);
         await VerifySchemaReviewAsync(source, queue, p, publisher, publishing, token);
         await AssertNoSourceMarkersAsync(source, token);
 
