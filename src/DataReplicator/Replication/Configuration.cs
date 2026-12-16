@@ -20,6 +20,8 @@ public sealed record ReplicationOptions
     public AlertPolicy Alerts { get; init; } = new();
     public Guid NotificationRevision { get; init; }
     public NotificationSettings Notifications { get; init; } = new();
+    public int ReconciliationMinutes { get; init; }
+    public int ReconciliationRows { get; init; } = 500;
     public int PollSeconds { get; init; } = 2;
     public int CommandTimeoutSeconds { get; init; } = 120;
     public int MarkerTimeoutSeconds { get; init; } = 360;
@@ -31,6 +33,8 @@ public sealed record ReplicationOptions
 
     internal static bool Valid(ReplicationOptions options) =>
         options.PollSeconds is >= 1 and <= 300
+        && options.ReconciliationMinutes is >= 0 and <= 1440
+        && options.ReconciliationRows is >= 1 and <= 100_000
         && options.CommandTimeoutSeconds is >= 5 and <= 3600
         && options.MarkerTimeoutSeconds is >= 5 and <= 3600
         && options.WindowTransactions is >= 1 and <= 1000

@@ -75,6 +75,22 @@
             </div>
         </div>
     </fieldset>
+    <fieldset class="panel mapping stack" disabled="@(!Model.Managed)">
+        <legend>Incremental reconciliation</legend>
+        <p>Check one table per interval while replication runs. Rotate through the mappings and compare primary keys and mapped values at a common checkpoint. <a asp-page="/Reconciliation">Review results</a>.</p>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="ReconciliationMinutes">Interval (minutes)</label>
+                <input asp-for="ReconciliationMinutes" type="number" min="0" max="1440" required />
+                <small>Zero disables scheduled checks. Each check uses additional source and target connections.</small>
+            </div>
+            <div class="stack">
+                <label asp-for="ReconciliationRows">Keys per side</label>
+                <input asp-for="ReconciliationRows" type="number" min="1" max="100000" required />
+                <small>The target stores a resume key for each side. Larger checks use more temporary storage and source version history.</small>
+            </div>
+        </div>
+    </fieldset>
     @if (Model.Managed)
     {
         <button type="submit" class="primary">Save settings</button>

@@ -404,6 +404,7 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
             {
                 PollSeconds = settings.PollSeconds, CommandTimeoutSeconds = settings.CommandTimeoutSeconds,
                 MarkerTimeoutSeconds = settings.MarkerTimeoutSeconds, WindowTransactions = settings.WindowTransactions,
+                ReconciliationMinutes = settings.ReconciliationMinutes, ReconciliationRows = settings.ReconciliationRows,
                 WindowRows = settings.WindowRows, WindowMiB = settings.WindowMiB,
                 RetentionHours = settings.RetentionHours, DistributorLimitMiB = settings.DistributorLimitMiB
             }
