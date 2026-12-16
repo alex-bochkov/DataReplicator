@@ -2,7 +2,7 @@
 
 DataReplicator is a .NET 10 Windows Service with a built-in Kestrel dashboard. It replicates SQL Server CDC changes to PostgreSQL and preserves source commit boundaries across the selected tables. It runs without IIS or a separately installed .NET runtime.
 
-**Pilot status.** Review the [deployment guide](docs/windows-deployment.md), [distribution protocol](docs/distributor-architecture.md) and [recovery and qualification guide](docs/recovery.md) before using production data.
+**Pilot status.** Start with the [pilot checklist](docs/pilot.md). Review the [deployment guide](docs/windows-deployment.md), [distribution protocol](docs/distributor-architecture.md) and [recovery and qualification guide](docs/recovery.md) before using production data.
 
 | Delivery | How it works | Outage budget |
 | --- | --- | --- |
@@ -20,6 +20,7 @@ DataReplicator is a .NET 10 Windows Service with a built-in Kestrel dashboard. I
 7. Check **Settings** for polling, timeouts, window limits, minimum retention and maximum retained payload per stream. Review each destination before confirming **Start snapshot**. Publication replaces all rows in the mapped target tables. Configure additional destinations separately and initialize each.
 8. Verify the source head, distributed and applied checkpoints. Run **Validate rows** on a representative workload. Use **Cluster** to confirm the active worker, heartbeat and standby participation. Configure external checks for the [health endpoints](docs/recovery.md).
 9. Open **Alerts** to review incidents, set policies and confirm recovery. Configure and test email and HTTPS delivery under **Notifications**. See the [monitoring guide](docs/monitoring.md) for the default thresholds, [SQL Server diagnostic permissions](docs/cdc-health.md), failover behavior and retry limits.
+10. Review [stream capacity](docs/distributor-capacity.md), then enable [incremental reconciliation](docs/incremental-reconciliation.md) in Settings when ready. Use **Recovery wizard** on the pipeline to review restored checkpoints and replay options.
 
 Fresh installations require no command-line database parameters or JSON editing. Installations with existing host settings or a local pipeline file continue in legacy mode. Preserve their original catalog, target metadata and pipeline IDs. There is no automatic migration or live editing of existing mappings.
 
@@ -50,6 +51,8 @@ dotnet test DataReplicator.slnx
 ```
 
 Supply `DR_TEST_SQLSERVER` and `DR_TEST_POSTGRES` connection strings for the full integration suite. Tests create and remove disposable databases and a temporary SQL Server login on those servers. Use development instances with CDC support and administrative test credentials.
+
+See [performance and recovery testing](docs/qualification.md), [database failover qualification](docs/failover-qualification.md) and [replay performance](docs/replication-performance.md) for reproducible workloads and the scope of the checks.
 
 ### References
 

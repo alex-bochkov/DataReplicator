@@ -2,7 +2,7 @@
 
 Run `bash .github/scripts/integration-tests.sh` from the repository root on a Linux test host with Docker, .NET 10, OpenSSL and Python 3. This starts disposable SQL Server 2025 Developer with SQL Agent and PostgreSQL 17 containers. The script accepts the SQL Server container EULA and removes the containers on exit. It does not use saved connections. Use a host approved for these images and license terms.
 
-The script runs the integration tests, the two-node dashboard smoke, and a fresh qualification workload. The GitHub Actions `database-test-results` artifact contains the test reports and `TestResults/qualification.json`. An interrupted run leaves the last phase and completed measurements marked incomplete. A green short run verifies the tested workload only.
+The script runs the integration tests, the two-node dashboard smoke, a fresh qualification workload and an [independent restore rehearsal](restore-rehearsal.md). The GitHub Actions `database-test-results` artifact contains the test reports and `TestResults/qualification.json`. An interrupted run leaves the last phase and completed measurements marked incomplete. A green short run verifies the tested workload only.
 
 ## What the qualification workload checks
 
@@ -43,4 +43,4 @@ This runs the outage and restarts **after** the normal soak. It can take more th
 | MIN_CATCHUP_X | 0 | Minimum drain throughput as a multiple of normal throughput |
 | MAX_RESTART_SECONDS | 0 | Maximum service restart and batch recovery time |
 
-Zero disables a performance threshold. Correctness checks always run. The restart scenario measures process loss with an in-flight target transaction. SQL Server AG and PostgreSQL primary switchovers, independent restores and production capacity need separate qualification.
+Zero disables a performance threshold. Correctness checks always run. The restart scenario measures process loss with an in-flight target transaction. SQL Server AG and PostgreSQL primary switchovers, physical backup retrieval and production capacity need separate qualification.

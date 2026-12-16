@@ -31,6 +31,10 @@ function Wait-DataReplicatorDashboard {
 try {
     Expand-Archive -LiteralPath $Archive -DestinationPath $install
     if (!(Test-Path $exe -PathType Leaf)) { throw 'Missing self-contained executable.' }
+    foreach ($guide in @('pilot.md', 'recovery.md', 'incremental-reconciliation.md', 'distributor-capacity.md',
+                          'distributor-architecture.md', 'failover-qualification.md', 'qualification.md', 'restore-rehearsal.md')) {
+        if (!(Test-Path (Join-Path $install $guide) -PathType Leaf)) { throw "Missing pilot guide $guide" }
+    }
     & (Join-Path $install 'Install-Service.ps1')
     $created = $true
     Wait-DataReplicatorDashboard
