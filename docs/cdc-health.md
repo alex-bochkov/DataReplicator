@@ -21,3 +21,7 @@ These permissions allow access to additional database diagnostics. Have the DBA 
 - **Scan errors** include failed scans and errors newer than the last observed successful scan. SQL error message text is never collected. Use the numeric error code where available to investigate on the source.
 
 See Microsoft Learn on [monitoring CDC](https://learn.microsoft.com/sql/relational-databases/track-changes/administer-and-monitor-change-data-capture-sql-server), [log scan sessions](https://learn.microsoft.com/sql/relational-databases/system-dynamic-management-views/change-data-capture-sys-dm-cdc-log-scan-sessions) and [CDC errors](https://learn.microsoft.com/sql/relational-databases/system-dynamic-management-objects/change-data-capture-sys-dm-cdc-errors).
+
+## Character data
+
+Map Unicode columns or verify that the code page for each mapped char/varchar column agrees with the SQL Server database and CDC change table. DataReplicator stops when it detects a conflicting code page. SQL Server can lose non-ASCII characters before the CDC reader ever sees them. A mismatched key can block an update, while a mismatched non-key value can silently corrupt data. See [Microsoft's CDC limitations](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/known-issues-and-errors-change-data-capture). Different sort orders still warrant a representative round-trip test. Review any existing affected streams and compare the actual source and target rows before resuming.
