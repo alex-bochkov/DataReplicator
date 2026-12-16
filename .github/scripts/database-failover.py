@@ -117,7 +117,11 @@ class Lab:
         def standby(query):
             return docker("exec", replica, "psql", "-XAtq", "-U", "postgres", "-v", "ON_ERROR_STOP=1",
                           "-c", query, quiet=True)
-        ready(lambda: standby("SELECT pg_is_in_recovery()") == "t", "Streaming standby startup")
+        try:
+            ready(lambda: standby("SELECT pg_is_in_recovery()") == "t", "Streaming standby startup")
+        except TimeoutError:
+            print(docker("logs", "--tail", "25", replica))
+            raise
         self.query("ALTER SYSTEM SET synchronous_standby_names = '*'")
         self.query("SELECT pg_reload_conf()")
         ready(lambda: self.query("SELECT count(*) FROM pg_stat_replication WHERE sync_state='sync'") == "1",
@@ -151,7 +155,8 @@ class Probe(ui.PipelineProbe):
 
 
 def create_group(a, b, pipe):
-    key = secrets.token_hex(24)
+    key = "Lab1!" + secrets.token_hex(24)
+    print("::add-mask::" + key)
     sql(a, f"""CREATE MASTER KEY ENCRYPTION BY PASSWORD = '{key}';
         CREATE CERTIFICATE partner WITH SUBJECT='ci partners';
         BACKUP CERTIFICATE partner TO FILE='/tmp/partner.cer'
@@ -216,7 +221,7 @@ def main():
     parser.add_argument("database", choices=["sqlserver-ag", "postgres"])
     ag = parser.parse_args().database == "sqlserver-ag"
     with contextlib.ExitStack() as cleanup:
-        lab = Lab(cleanup)
+        lab = Lab(cleanup.enter_context(contextlib.ExitStack()))
         a = lab.sql_server("sqla")
         b = lab.sql_server("sqlb") if ag else None
         source = Listener(cleanup, a, 1433)

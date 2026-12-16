@@ -6,3 +6,4 @@ data/
 appsettings.Local.json
 *.user
 .env
+**/__pycache__/
