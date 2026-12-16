@@ -1,0 +1,155 @@
+@page "{id:guid}"
+@model RecoveryModel
+@{
+    ViewData["Title"] = "Checkpoint recovery";
+    var definition = Model.Definition;
+}
+<div class="page-heading">
+    <div>
+        <a class="back" asp-page="/Pipeline" asp-route-id="@definition.Id">Back to @definition.Name</a>
+        <h1>Checkpoint recovery</h1>
+        <p class="muted">@definition.Name · @definition.Source to @definition.Target · @Display.Phase(Model.Status.Phase)</p>
+    </div>
+    <a class="button" asp-page="/Recovery" asp-route-id="@definition.Id">Refresh checks</a>
+</div>
+@if (Model.Message is { } message)
+{
+    <p class="notice" role="status">@message</p>
+}
+@if (Model.Status.ActionError is { } actionError)
+{
+    <p class="notice error" role="alert">@actionError</p>
+}
+@if (Model.Error is { } error)
+{
+    <p class="notice error" role="alert">Recovery blocked. @error</p>
+    <p>Keep the original backups. Check the primary endpoints, CDC visibility, service permissions and last consistent restore point before retrying.</p>
+}
+@if (Model.Review is { } review)
+{
+    var state = review.Target;
+    var step = review.Step;
+    var action = step switch
+    {
+        RecoveryStep.Pause => "Pause delivery",
+        RecoveryStep.Resume => "Resume delivery",
+        RecoveryStep.Repair => "Repair acknowledgement",
+        RecoveryStep.Replace => "Replace destination rows",
+        RecoveryStep.Validate => "Run full validation",
+        _ => "Recovery blocked"
+    };
+    <h2>1. Verify the restore point</h2>
+    <div class="panel checkpoints">
+        <div><span>Source head</span><code>@review.Source.Head</code></div>
+        @if (review.Stream is { } stream)
+        {
+            <div><span>Captured through</span><code>@stream.Captured.Lsn</code></div>
+            <div><span>Retained floor</span><code>@stream.Floor</code></div>
+            <div><span>Acknowledged</span><code>@Display.Value(stream.Acknowledged?.ToString())</code></div>
+        }
+        <div><span>Authoritative target</span><code>@state.Checkpoint?.Lsn</code></div>
+        <div><span>Delivery</span><strong>@(state.Paused ? "Paused" : "Enabled")</strong></div>
+    </div>
+    <p class="inset muted small">These live checks are read-only. They verify bindings and CDC coverage. For retained replay, they check sequence continuity and decode the first pending commit. Delivery verifies each subsequent checksum.</p>
+    @if (state.LastError is { } lastError)
+    {
+        <p class="notice error">@lastError</p>
+    }
+    @foreach (var gap in review.Source.Gaps)
+    {
+        <p class="notice error">@gap</p>
+    }
+    <details class="inset">
+        <summary>Source lineage and mapped tables</summary>
+        <p class="inset">Database GUID <code>@review.Source.Schema.DatabaseId</code> · Recovery fork <code>@review.Source.Schema.RecoveryFork</code></p>
+        <div class="table-panel">
+            <table>
+                <thead><tr><th>Capture</th><th>Minimum LSN</th><th>Destination table</th></tr></thead>
+                <tbody>
+                    @foreach (var table in definition.Tables)
+                    {
+                        <tr><td>@table.CaptureInstance</td><td><code>@review.Source.Minimums[table.CaptureInstance]</code></td><td>@table.TargetName</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </details>
+    @if (definition.Distributor is not null)
+    {
+        <h2>Enabled subscribers on @definition.Distributor</h2>
+        <div class="table-panel">
+            <table>
+                <thead><tr><th>Pipeline</th><th>Latest registered snapshot</th><th>Distributor acknowledgement</th></tr></thead>
+                <tbody>
+                    @foreach (var peer in review.Subscribers)
+                    {
+                        <tr><th scope="row">@Model.Subscriber(peer.Id) @(peer.Id == definition.Id ? "(current)" : "")</th>
+                            <td><code>@Display.Value(peer.Snapshot?.ToString())</code></td>
+                            <td><code>@Display.Value(peer.Applied?.ToString())</code></td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        <p class="inset muted small">Stream <code>@definition.EffectiveStreamId</code>. Check every destination separately. A registered snapshot alone cannot prove publication. After a CDC gap every enabled subscriber must acknowledge a compatible replacement before capture can resume.</p>
+    }
+    <h2>2. @action</h2>
+    @if (step == RecoveryStep.Blocked)
+    {
+        <p class="notice error" role="alert">@review.Reason</p>
+    }
+    else
+    {
+        <form method="post" class="stack panel">
+            <p>@review.Reason</p>
+            @if (Model.Ticket is { } ticket)
+            {
+                <input type="hidden" name="ticket" value="@ticket" />
+                @if (review.RequiresName)
+                {
+                    <label class="field">Type <strong>@definition.Name</strong> to confirm
+                        <input name="name" autocomplete="off" maxlength="100" required />
+                    </label>
+                }
+                <label class="check">
+                    <input type="checkbox" name="confirmed" value="true" required />
+                    @(step switch
+                    {
+                        RecoveryStep.Repair => "I verified that the restored rows, ownership and checkpoint came from one consistent backup and were not edited.",
+                        RecoveryStep.Replace => $"I have a recovery backup. Replace all rows in {definition.Tables.Length} mapped tables on {definition.Target} and resume delivery. A new snapshot cannot restore missing transaction history.",
+                        RecoveryStep.Pause => "Pause this destination. Capture on a shared stream can continue.",
+                        RecoveryStep.Resume => "I verified the destination backup and approve replay from the saved target checkpoint.",
+                        _ => "Allow a full source read and a comparison of all mapped rows."
+                    })
+                </label>
+                <button type="submit" class="primary">@action</button>
+            }
+            else
+            {
+                <p class="muted">Wait for pending work to finish and check worker health before refreshing. Checkpoint repair requires a managed site with a shared audit log.</p>
+            }
+        </form>
+    }
+    <h2>3. Verify catch-up</h2>
+    <p>After delivery resumes, check the backlog and run a fresh comparison. Confirm that the comparison time follows the restore and that every table matches.</p>
+    @if (state.ValidatedAt is { } validatedAt)
+    {
+        <p class="inset"><strong>Last validation @validatedAt.ToString("u")</strong></p>
+        <div class="table-panel">
+            <table>
+                <thead><tr><th>Table</th><th>Source rows</th><th>Target rows</th><th>Missing</th><th>Extra</th><th>Result</th></tr></thead>
+                <tbody>
+                    @foreach (var table in state.Validation)
+                    {
+                        <tr><th scope="row">@table.Table</th><td>@table.SourceRows</td><td>@table.TargetRows</td>
+                            <td>@table.MissingRows</td><td>@table.ExtraRows</td>
+                            <td><span class="status @(table.Matches ? "healthy" : "failing")">@(table.Matches ? "Match" : "Mismatch")</span></td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+}
+@if (definition.Distributor is not null)
+{
+    <p class="inset"><a asp-page="/Schema" asp-route-id="@definition.Id">Review source schema changes</a></p>
+}

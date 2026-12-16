@@ -30,7 +30,7 @@ public sealed partial class ReplicationIntegrationTests
         await using var pg = new NpgsqlConnection(pgAdmin.ConnectionString);
         await sql.OpenAsync(token);
         await pg.OpenAsync(token);
-        await ExecuteAsync(sql, $"CREATE DATABASE {Identifiers.Sql(name)}", token);
+        await ExecuteAsync(sql, $"CREATE DATABASE {Identifiers.Sql(name)} COLLATE Latin1_General_100_CI_AS_SC_UTF8", token);
         try
         {
             await ExecuteAsync(sql, $"CREATE LOGIN {Identifiers.Sql(login)} WITH PASSWORD = '{password}'", token);
@@ -55,7 +55,8 @@ public sealed partial class ReplicationIntegrationTests
                     EXEC sys.sp_cdc_enable_table @source_schema=N'dbo', @source_name=N'Child',
                         @role_name=N'data_replicator_cdc_reader', @supports_net_changes=0;
                     INSERT INTO dbo.Parent(Id,Tenant,Label) VALUES
-                        (1,N'private-key-λ',NULL), (2,N'private-key-λ',N'two'), (3,N'private-key-λ',N'three');
+                        (1,N'private-key-λ',NULL), (2,N'private-key-λ',N'two'), (3,N'private-key-λ',N'three'),
+                        (8,N'hidden-key-λ',N'static');
                     """, token);
                 await PrepareReadOnlyFixtureAsync(source, login, sourceReader.ConnectionString, token);
                 await using var workload = new BackgroundWorkload(sourceAdmin.ConnectionString, token);
@@ -150,7 +151,7 @@ public sealed partial class ReplicationIntegrationTests
                 var (_, second) = await ReconciliationStore.HistoryAsync(destination, definition.Id, token);
                 Assert.True(second[0].Complete);
                 Assert.True(second[0].Matches);
-                Assert.Equal(1, second[0].Keys);
+                Assert.Equal(2, second[0].Keys);
 
                 await ExecuteAsync(destination, """
                     UPDATE parent SET label='three' WHERE id=3;
@@ -165,7 +166,7 @@ public sealed partial class ReplicationIntegrationTests
                 Assert.Equal(4, history.Length);
                 Assert.Equal(2, history[0].Pass);
                 Assert.Equal(3, history[1].Keys);
-                Assert.Equal(2, history[0].Keys);
+                Assert.Equal(3, history[0].Keys);
                 Assert.True(history[0].Complete);
                 Assert.All(history.Take(2), r => Assert.True(r.Matches));
                 // Four key columns allow 250 keys per side in one SQL
@@ -178,7 +179,7 @@ public sealed partial class ReplicationIntegrationTests
                 Assert.Equal(0, (await CheckAsync(rows: 100000)).OpenTables);
                 var (_, final) = await ReconciliationStore.HistoryAsync(destination, definition.Id, token);
                 Assert.True(final[0].Matches);
-                Assert.Equal(515, final[0].Keys);
+                Assert.Equal(516, final[0].Keys);
                 Assert.True(final[0].Complete);
                 var state = await new PostgresTarget(destination, definition.Id).ReadStateAsync(null, false, token);
                 Assert.Null(state.ValidatedAt);

@@ -11,7 +11,7 @@ internal sealed record SnapshotBoundary(Position Lower, Position Upper, DateTime
 internal sealed record StreamState(SourceSchema Schema, Position Captured, Lsn Floor, long Bytes,
     DateTime CapturedAt, string? Owner, Lsn? Snapshot, Lsn? Acknowledged, long Backlog, string? PersistedSignature = null);
 
-internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinition pipeline)
+internal sealed partial class PostgresDistributor(NpgsqlConnection db, PipelineDefinition pipeline)
 {
     private static readonly Lazy<string> Migration = new(() =>
     {
@@ -233,6 +233,8 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
 
         long total = 0;
         var count = 0;
+        await using var pending = new NpgsqlBatch(db);
+        long buffered = 0;
         foreach (var item in commits)
         {
             if (item.Position.Lsn <= prior || item.Position.Lsn > window.Through.Lsn)
@@ -241,22 +243,34 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
             total += payload.Length;
             if (stream.Bytes + total > capacity)
                 throw new ReplicationException("Distributor payload limit reached. Recover subscribers or increase capacity. Check SQL Server CDC retention.");
-            await using var append = Command("""
+            if (buffered > 0 && buffered + payload.Length > PageBytes)
+            {
+                await FlushAsync(pending, token);
+                buffered = 0;
+            }
+            var append = new NpgsqlBatchCommand("""
                 INSERT INTO data_replicator_distributor.transactions
                     (stream_id,commit_lsn,previous_lsn,payload,payload_binary,payload_sha256,payload_bytes,sequence_number)
                 SELECT @id,@lsn,@prior,'{"version":1}'::jsonb,@payload,@digest,@bytes,captured_sequence+@offset
                 FROM data_replicator_distributor.streams WHERE stream_id=@id
                 """);
+            append.Parameters.AddWithValue("id", Id);
             append.Parameters.AddWithValue("lsn", item.Position.Lsn.ToArray());
             append.Parameters.AddWithValue("prior", prior.ToArray());
             append.Parameters.AddWithValue("payload", payload);
             append.Parameters.AddWithValue("digest", Digest(prior, payload));
             append.Parameters.AddWithValue("bytes", payload.Length);
             append.Parameters.AddWithValue("offset", ++count);
-            if (await append.ExecuteNonQueryAsync(token) != 1)
-                throw new ReplicationException("Missing distributor stream.");
+            pending.BatchCommands.Add(append);
+            buffered += payload.Length;
+            if (pending.BatchCommands.Count == PageSize || buffered >= PageBytes)
+            {
+                await FlushAsync(pending, token);
+                buffered = 0;
+            }
             prior = item.Position.Lsn;
         }
+        if (pending.BatchCommands.Count > 0) await FlushAsync(pending, token);
 
         await using var advance = Command("""
             UPDATE data_replicator_distributor.streams SET captured_lsn=@lsn, captured_at=clock_timestamp(),
@@ -300,9 +314,14 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         var lsn = new Lsn(row.GetFieldValue<byte[]>(0));
         var previous = new Lsn(row.GetFieldValue<byte[]>(1));
         var payload = row.GetFieldValue<byte[]>(2);
+        return Decode(bound, after, lsn, previous, payload, row.GetFieldValue<byte[]>(3));
+    }
+
+    private CdcTransaction Decode(BoundPipeline bound, Lsn after, Lsn lsn, Lsn previous, byte[] payload, byte[] digest)
+    {
         // A subscriber's initial snapshot or validation marker may lie between
         // two stored commits. A predecessor above the checkpoint means a hole.
-        if (previous > after || !CryptographicOperations.FixedTimeEquals(Digest(previous, payload), row.GetFieldValue<byte[]>(3)))
+        if (previous > after || !CryptographicOperations.FixedTimeEquals(Digest(previous, payload), digest))
             throw new TransactionApplyException(lsn, new DataIntegrityException("Distributor sequence or checksum mismatch. The checkpoint was preserved."));
         try { return TransactionCodec.Decode(payload, bound, lsn); }
         catch (ReplicationException error)

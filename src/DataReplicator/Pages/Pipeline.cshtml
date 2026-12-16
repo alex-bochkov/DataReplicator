@@ -13,6 +13,10 @@
         <h1>@Model.Definition.Name</h1>
         <p class="muted">@Model.Definition.Source @(Model.Definition.Distributor is null ? "directly" : $"via {Model.Definition.Distributor}") to @Model.Definition.Target</p>
     </div>
+    @if (User.IsInRole("Admin"))
+    {
+        <a class="button" asp-page="/Recovery" asp-route-id="@Model.Definition.Id">Recovery wizard</a>
+    }
     @if (Model.Definition.Distributor is not null && User.IsInRole("Admin"))
     {
         <a class="button" asp-page="/Schema" asp-route-id="@Model.Definition.Id">Review source schema</a>

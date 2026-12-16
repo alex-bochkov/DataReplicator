@@ -133,6 +133,9 @@ class PipelineProbe:
         review_link = re.search(r'href="(/Schema/[a-f0-9-]+)"', page, re.I)
         check(review_link, "Missing schema review link")
         self.review_url = review_link.group(1)
+        self.pipeline_url = link.group(1)
+        self.recovery_url = self.pipeline_url.replace("/Pipeline/", "/Recovery/")
+        check(self.recovery_url in page, "Missing checkpoint recovery link")
         check("Worker activity" in page and ("Scan age" in page or "Waiting for the first read-only CDC check" in page),
               "Missing pipeline worker and native CDC diagnostics")
         result = node.post(link.group(1), {"action": "Initialize", "confirmed": "true"}, page)
@@ -157,6 +160,60 @@ class PipelineProbe:
                                     "WHERE kind='snapshot' AND upper_lsn > lower_lsn", self.name) == "1",
                  "The distributor must record one completed snapshot interval")
         print("Verified SELECT-only SQL Server discovery, snapshot publication and PostgreSQL distributor marker")
+
+    def verify_recovery(self, node):
+        def idle():
+            return self.query("SELECT count(*) FROM data_replicator_control.runtime "
+                              "WHERE action IS NULL AND NOT dispatched", self.name) == "1"
+
+        wait_for(idle, "Initialization did not finish")
+        plan = node.request(self.recovery_url)
+        check("Authoritative target" in plan and "Run full validation" in plan and "dbo_Items" in plan,
+              "Incomplete checkpoint recovery review")
+        check("Action queued" in node.post(self.pipeline_url, {"action": "Pause"}), "Pause request failed")
+        wait_for(lambda: idle() and self.query("SELECT paused FROM data_replicator.pipeline_state", self.target) == "t",
+                 "Destination did not pause")
+        paused = node.request(self.recovery_url)
+        check("Resume delivery" in paused, "Expected a reviewed resume plan")
+        ticket = re.search(r'name="ticket" value="([^"]+)"', paused)
+        check(ticket, "Missing recovery confirmation")
+        result = node.post(self.recovery_url, {"ticket": "invalid", "confirmed": "true"}, paused)
+        check("Confirmation expired" in result and idle(), "Unreviewed recovery request accepted")
+        result = node.post(self.recovery_url, {"ticket": ticket[1], "confirmed": "true"}, paused)
+        check("Resume requested" in result, "Reviewed resume request rejected")
+        wait_for(lambda: idle() and self.query("SELECT paused FROM data_replicator.pipeline_state", self.target) == "f",
+                 "Reviewed resume did not finish")
+        result = node.post(self.recovery_url, {"ticket": ticket[1], "confirmed": "true"}, paused)
+        check("plan or worker state changed" in result and idle(), "Stale recovery approval accepted")
+        print("Verified admin recovery preflight, signed confirmation, resume and stale approval rejection")
+
+    def verify_reconciliation(self, node):
+        route = self.pipeline_url.replace("/Pipeline/", "/Reconciliation/")
+        check(route in node.request("/Reconciliation"), "No link to pipeline comparison history")
+        check("Scheduled checks are off" in node.request(route), "Incremental checks must be opt-in")
+        settings = dict(PollSeconds=1, CommandTimeoutSeconds=60, MarkerTimeoutSeconds=90, WindowTransactions=20,
+                        WindowRows=5000, WindowMiB=25, RetentionHours=8, DistributorLimitMiB=1000,
+                        ReconciliationMinutes=1, ReconciliationRows=100)
+        check("Replication settings saved" in node.post("/Settings", settings), "Cannot enable checks")
+        last_write = 0
+
+        def compared():
+            nonlocal last_write
+            page = node.request(route)
+            if "Completed reconciliation pages" in page:
+                check("Review differences on" not in page and "public.items" in page,
+                      "Unexpected result from scheduled comparison")
+                return True
+            if time.monotonic() - last_write >= 2:
+                self.sql("SET NOCOUNT ON; INSERT INTO dbo.Workload DEFAULT VALUES;")
+                last_write = time.monotonic()
+            return False
+
+        wait_for(compared, "No completed scheduled comparison", timeout=120)
+        settings["ReconciliationMinutes"] = 0
+        check("Replication settings saved" in node.post("/Settings", settings), "Cannot disable checks")
+        check("Completed reconciliation pages" in node.request(route), "Lost history when disabling schedule")
+        print("Verified automatic incremental comparison, persistent history and schedule controls")
 
     def verify_schema_review(self, node):
         check("No blocked schema changes" in node.request(self.review_url), "Unexpected initial schema history")
@@ -462,6 +519,9 @@ def verify_access(first, admin, operator, connection, pipeline):
     check("Replication pipelines" in first.post("/Login", {"Password": operator}, login), "Operator sign-in failed")
     if pipeline:
         first.request(pipeline.review_url, status=403)
+        first.request(pipeline.recovery_url, status=403)
+        route = pipeline.pipeline_url.replace("/Pipeline/", "/Reconciliation/")
+        check("Completed reconciliation pages" in first.request(route), "Operator cannot review comparison history")
     check("Replication alerts" in first.request("/Alerts"), "Operator cannot access incidents")
     for page in ("/Connections", "/Settings", "/Cluster", "/Setup", "/Notifications", "/AlertPolicies"):
         first.request(page, status=403)
@@ -499,6 +559,8 @@ def main():
         wait_for(lambda: "Active" in first.request("/Cluster"), "First node did not become active")
         if pipeline:
             pipeline.start(first)
+            pipeline.verify_recovery(first)
+            pipeline.verify_reconciliation(first)
         second = start_node()
         second.configure(connection, admin)
         verify_failover(first, second, pipeline)

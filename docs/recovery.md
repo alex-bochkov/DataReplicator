@@ -14,6 +14,25 @@ Open **Alerts** for active incidents, delivery results and recovery history. Adm
 
 Open a pipeline for the reader and apply heartbeats, checkpoints and CDC scan health. An idle database can have an older capture head. Check scan progress and pending work before treating head age as a stall. See the [monitoring guide](monitoring.md) for threshold defaults, notification delivery and unknown outcomes.
 
+## Checkpoint recovery wizard
+
+Open the affected **Pipeline** and choose **Recovery wizard** as an administrator. Keep the original backups intact. Fence previous primaries, suspend unrelated changes and restore each destination's mapped tables, `pipeline_state` and `table_ownership` from a single consistent backup. Restore the catalog and distributor to the same site and stream. Reconnect nodes to the existing catalog if necessary. Use a separate environment for recovery rehearsals.
+
+1. **Verify the restore point.** Refresh the read-only checks. Compare the database GUID, recovery fork, CDC low watermarks, capture position, retained floor and authoritative target checkpoint. Review each subscriber independently. Its registered snapshot can precede target publication. An acknowledgement is a retention hint. Neither proves the current destination contents.
+2. **Follow the proposed action.** Confirm each step separately. A review expires after ten minutes. Refresh after a worker finishes or if an operation times out. Recheck the current positions before repeating any interrupted operation.
+3. **Verify catch-up.** Check alerts, capture, apply progress and backlog. Run a fresh full comparison. Check the UTC completion time and every table's missing and extra counts. Compare against an independent source ledger for historical completeness. Record the recovery interval and any lost history.
+
+| Finding | Action |
+| --- | --- |
+| Retained history covers the target | Resume the paused subscriber. A lagging acknowledgement is repaired by the normal worker using its committed target checkpoint. |
+| A restored target is behind its acknowledgement | Pause first. If the replay chain is intact, review the checkpoint and confirm the exact pipeline name. **Repair acknowledgement** moves only that consumer's retention hint back to the verified target checkpoint. It never edits a target LSN, changes target rows or writes to SQL Server. Check the new positions, then explicitly resume. |
+| Required records precede the retained floor or SQL Server has lost CDC coverage | Prefer restoring a compatible backup. If the binding still matches, the wizard can request a replacement snapshot after a pause and explicit confirmation. It replaces all mapped target rows and resumes delivery. Every subscriber needs a compatible replacement after a shared CDC gap. Lost transaction history remains lost. |
+| Missing metadata, unverified lineage, damaged queue, inconsistent ownership, unrecognized position or source head regression | Recovery is blocked. Restore the correct databases and resolve the mismatch before retrying. Use a new stream for a changed source. Never fabricate a checkpoint. |
+
+Recovery checks use live endpoints. The distributor check follows ordered predecessor and sequence metadata through capture and decodes the first pending transaction. Ordinary replay verifies every subsequent payload before applying it. Checks have a 60-second deadline. A successful review cannot establish that a backup contains the correct application rows. Explicitly verify the backup before approving replay.
+
+Acknowledgement repair requires a healthy managed site. The control audit records the request before either database is changed. The service takes the destination lock and the publisher's stream lock, rechecks the approved state, commits the conservative retention pin, then clears only the matching destination history warning. If interrupted between commits, refresh and confirm the remaining cleanup while still paused. Audit entries record intent. The destination and distributor show the outcome.
+
 ## Recovery procedures
 
 | Event | Operator action | Verification |
