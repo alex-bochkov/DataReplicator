@@ -167,9 +167,10 @@ public sealed partial class ReplicationEngine
     {
         var through = marker?.Lsn ?? stream.Captured.Lsn;
         var initial = checkpoint;
+        var cursor = store.OpenCursor(bound, stream.Captured.Lsn);
         while (checkpoint.Lsn < through && budget-- > 0 && (marker is not null || !run.HasPending))
         {
-            var next = await store.NextAsync(bound, checkpoint.Lsn, stream.Captured.Lsn, token);
+            var next = await cursor.ReadAsync(checkpoint.Lsn, budget + 1, token);
             // A marker may fall in an interval containing no mapped rows.
             if (marker is not null && next.Position.Lsn > marker.Lsn)
                 next = new CdcTransaction(marker, []);

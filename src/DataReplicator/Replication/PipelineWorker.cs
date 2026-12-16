@@ -583,8 +583,13 @@ public sealed class PipelineWorker(
         }
     }
 
-    private TimeSpan PollDelay(int failures) =>
-        TimeSpan.FromSeconds(Math.Min(300, options.Value.PollSeconds * (1 << Math.Min(5, failures))));
+    private TimeSpan PollDelay(int failures) => RetryDelay(options.Value.PollSeconds, failures);
+
+    // Allow two ordinary polls for a brief failover. Back off sustained
+    // failures, keeping the operator's poll interval as the minimum.
+    internal static TimeSpan RetryDelay(int pollSeconds, int failures) =>
+        TimeSpan.FromSeconds(Math.Min(Math.Max(30, pollSeconds),
+            pollSeconds * (1 << Math.Clamp(failures - 2, 0, 5))));
 
     private async Task WorkAsync(PipelineDefinition pipeline, CancellationToken token)
     {
