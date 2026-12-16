@@ -63,3 +63,5 @@ PY
 python3 .github/scripts/dashboard-smoke.py --postgres-container "$pg" --port "${pg_address##*:}" --sql-container "$sql"
 
 python3 .github/scripts/qualification.py --postgres-container "$pg" --port "${pg_address##*:}" --sql-container "$sql"
+
+python3 .github/scripts/restore-rehearsal.py --postgres-container "$pg" --port "${pg_address##*:}" --sql-container "$sql"
