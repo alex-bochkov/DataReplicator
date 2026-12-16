@@ -97,3 +97,39 @@ summary { cursor: pointer; color: var(--accent); }
     main { padding-block: 22px 36px; }
     .panel { padding: 14px; }
 }
+
+#alert-status .alert-warning { background: #fff0cc; color: #744508; }
+#alert-status tbody th, #alert-status td { overflow-wrap: anywhere; }
+#alert-status .alert-actions { min-width: 13rem; width: fit-content; }
+#alert-status .alert-actions button { flex: none; white-space: nowrap; }
+#alert-status .alert-actions > div { display: flex; gap: 6px; }
+#alert-status .alert-actions button, #alert-status .alert-actions select { font-size: .9rem; padding: 6px 9px; }
+.alert-thresholds th small { display: block; font-weight: 400; margin-top: 3px; }
+.alert-thresholds td { vertical-align: middle; }
+@media (min-width: 1025px) {
+    #alert-status tbody th, #alert-status td { min-width: 8rem; }
+    #alert-status .alert-detail { min-width: 14rem; width: 27%; }
+    #alert-status time { display: block; text-wrap: balance; }
+    .alert-thresholds td:has(input) { width: 15%; min-width: 8rem; }
+}
+@media (max-width: 1024px) {
+    #alert-status thead, .alert-thresholds thead { display: block; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    #alert-status tbody tr, .alert-thresholds tbody tr {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+        padding: 14px;
+    }
+    #alert-status tbody tr { grid-template-columns: 1fr auto; }
+    #alert-status tbody tr + tr, .alert-thresholds tbody tr + tr { border-top: 1px solid var(--border); }
+    #alert-status tbody tr > *, .alert-thresholds tbody tr > * { padding: 0; border: 0; min-width: 0; }
+    #alert-status td:nth-child(n+3), .alert-thresholds th { grid-column: 1 / -1; }
+    .alert-thresholds td:nth-child(2) { grid-column: 1 / -1; color: var(--muted); font-size: .85rem; }
+    #alert-status td[data-label]::before, .alert-thresholds td[data-label]::before {
+        display: block;
+        content: attr(data-label);
+        color: var(--muted);
+        font-size: .85rem;
+        margin-bottom: 3px;
+    }
+}

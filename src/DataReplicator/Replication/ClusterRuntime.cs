@@ -22,7 +22,7 @@ internal static class ClusterRuntime
                 dispatched boolean NOT NULL DEFAULT false,
                 interrupted boolean NOT NULL DEFAULT false
             );
-            """, db, tx);
+            """ + AlertStore.Ddl, db, tx);
         await command.ExecuteNonQueryAsync(token);
         await tx.CommitAsync(token);
     }
@@ -37,9 +37,11 @@ internal static class ClusterRuntime
     public static async Task HeartbeatAsync(NpgsqlConnection db, CancellationToken token)
     {
         await using var cmd = new NpgsqlCommand("""
-            SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
+            UPDATE data_replicator_control.monitor SET scheduler_at=clock_timestamp()
+            WHERE singleton AND EXISTS (SELECT FROM pg_catalog.pg_locks
                 WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted AND objsubid=1
                 AND classid::bigint=($1 >> 32) AND objid::bigint=($1 & 4294967295))
+            RETURNING true
             """, db);
         cmd.Parameters.AddWithValue(Scheduler);
         if (await cmd.ExecuteScalarAsync(token) is not true)

@@ -286,7 +286,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
 
         if (await importer.CompleteAsync(token) != (ulong)count)
         {
-            throw new ReplicationException($"PostgreSQL copied an unexpected row count for {table.Mapping.TargetName}.");
+            throw new DataIntegrityException($"PostgreSQL copied an unexpected row count for {table.Mapping.TargetName}.");
         }
 
         report(count);
@@ -320,7 +320,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
                         || change.Values.Length != table.Columns.Length
                         || change.Before is not null && change.Before.Length != table.Columns.Length)
                     {
-                        throw new ReplicationException($"Incomplete CDC images for {table.Mapping.TargetName}.");
+                        throw new DataIntegrityException($"Incomplete CDC images for {table.Mapping.TargetName}.");
                     }
 
                     void Remove(object?[] key)
@@ -349,7 +349,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
                     var (index, insert) = operations[i];
                     var affected = batch.BatchCommands[i].RecordsAffected;
                     if (insert ? affected != 1 : affected is not (0 or 1))
-                        throw new ReplicationException($"Unexpected staging row count for {pipeline.Tables[index].Mapping.TargetName}.");
+                        throw new DataIntegrityException($"Unexpected staging row count for {pipeline.Tables[index].Mapping.TargetName}.");
                     deltas[index] += insert ? affected : -affected;
                 }
             }
@@ -382,7 +382,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
                     if (batch.BatchCommands[index].RecordsAffected != 1)
                     {
                         var table = pipeline.Tables[chunk[index].TableIndex].Mapping.TargetName;
-                        throw new ReplicationException($"The CDC mutation affected an unexpected number of rows in {table}.");
+                        throw new DataIntegrityException($"The CDC mutation affected an unexpected number of rows in {table}.");
                     }
                 }
             }
@@ -398,7 +398,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
     {
         if (through.Lsn <= expected.Lsn || changes is not null && changes.Position != through)
         {
-            throw new ReplicationException("A CDC checkpoint advance must match the next processed commit boundary.");
+            throw new DataIntegrityException("A CDC checkpoint advance must match the next processed commit boundary.");
         }
 
         await using var transaction = await BeginWriteAsync(token);
@@ -493,7 +493,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         {
             if (await CountAsync(table.LiveSql, transaction, token) != expectedCounts[table.Index])
             {
-                throw new ReplicationException($"The published row count for {table.Mapping.TargetName} did not match staging.");
+                throw new DataIntegrityException($"The published row count for {table.Mapping.TargetName} did not match staging.");
             }
         }
 
@@ -557,7 +557,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         foreach (var index in table.KeyIndexes)
         {
             AddValue(command, table.Columns[index], keys[index]
-                ?? throw new ReplicationException($"CDC omitted a non-null key value for {table.Mapping.TargetName}."));
+                ?? throw new DataIntegrityException($"CDC omitted a non-null key value for {table.Mapping.TargetName}."));
         }
 
         return command;

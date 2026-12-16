@@ -9,7 +9,8 @@ namespace DataReplicator.Replication;
 
 public class ReplicationException(string message) : Exception(message);
 internal sealed class ReinitializationRequiredException(string message) : ReplicationException(message);
-internal sealed class CaptureOrderException(string message) : ReplicationException(message);
+internal class DataIntegrityException(string message) : ReplicationException(message);
+internal sealed class CaptureOrderException(string message) : DataIntegrityException(message);
 internal sealed class TransactionApplyException(Lsn lsn, Exception cause) : Exception("CDC transaction failed.", cause)
 {
     public Lsn Lsn { get; } = lsn;

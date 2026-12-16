@@ -49,7 +49,7 @@ jobs:
       - name: Package release files and checksum
         shell: pwsh
         run: |
-          Copy-Item scripts/Install-Service.ps1,docs/windows-deployment.md,docs/recovery.md,docs/schema-evolution.md,LICENSE -Destination publish
+          Copy-Item scripts/Install-Service.ps1,docs/windows-deployment.md,docs/recovery.md,docs/schema-evolution.md,docs/monitoring.md,docs/cdc-health.md,LICENSE -Destination publish
           "DataReplicator $env:BUILD_VERSION ($env:GITHUB_SHA)" | Set-Content publish/version.txt
           Compress-Archive -Path publish/* -DestinationPath $env:ARCHIVE
           $hash = (Get-FileHash $env:ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()

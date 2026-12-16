@@ -14,10 +14,12 @@
             @if (User.Identity?.IsAuthenticated == true)
             {
                 <a asp-page="/Index">Pipelines</a>
+                <a asp-page="/Alerts">Alerts</a>
                 @if (User.IsInRole("Admin"))
                 {
                     <a asp-page="/Connections">Connections</a>
                     <a asp-page="/Settings">Settings</a>
+                    <a asp-page="/Notifications">Notifications</a>
                     <a asp-page="/Cluster">Cluster</a>
                 }
                 <form method="post" asp-page="/Login" asp-page-handler="SignOut">

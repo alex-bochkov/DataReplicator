@@ -17,6 +17,9 @@ public sealed record ReplicationOptions
     public Dictionary<string, string> Sources { get; init; } = new();
     public Dictionary<string, string> Targets { get; init; } = new();
     public Dictionary<string, string> Distributors { get; init; } = new();
+    public AlertPolicy Alerts { get; init; } = new();
+    public Guid NotificationRevision { get; init; }
+    public NotificationSettings Notifications { get; init; } = new();
     public int PollSeconds { get; init; } = 2;
     public int CommandTimeoutSeconds { get; init; } = 120;
     public int MarkerTimeoutSeconds { get; init; } = 360;

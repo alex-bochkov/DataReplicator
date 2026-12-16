@@ -8,9 +8,12 @@
      data-initialized="@((status.Checkpoint is not null).ToString().ToLowerInvariant())"
      data-reinitialize="@((status.Phase == PipelinePhase.ReinitializationRequired).ToString().ToLowerInvariant())"></div>
 <div class="metrics">
-    <div class="metric"><span>Status</span><strong class="status @Display.PhaseClass(status.Phase)">@Display.Phase(status.Phase)</strong></div>
+    <div class="metric"><span>Status</span><strong class="status @(status.HasAlert ? "failing" : Display.PhaseClass(status.Phase))">@Display.Phase(status.Phase)</strong></div>
     <div class="metric"><span>Capture head age</span><strong>@Display.Duration(status.CaptureLag)</strong></div>
     <div class="metric"><span>Apply lag</span><strong>@Display.Duration(status.ApplyLag)</strong></div>
+    <div class="metric"><span>End-to-end lag</span><strong>@Display.Duration(status.EndToEndLag)</strong>
+        <small>Includes native CDC latency when available</small>
+    </div>
     <div class="metric"><span>CDC retention margin</span><strong>@Display.Duration(status.RetentionMargin)</strong>
         <small>Checkpoint time above the latest CDC low watermark</small>
     </div>
@@ -66,13 +69,64 @@
         <p class="notice">Delivery is paused. The distributor retains pending records for this target. Monitor stream capacity until delivery resumes.</p>
     }
 }
-@if (status.CapacityWarning)
+@if (status.Warnings is { Length: > 0 } warnings)
 {
-    <p class="notice error" role="alert">At least 80% of the distributor payload budget is in use. Check paused subscribers, available disk space and SQL Server retention.</p>
+    <p class="notice error" role="alert">
+        Current signals include @string.Join(", ", warnings). <a asp-page="/Alerts">Review incidents</a>
+    </p>
 }
-@if (status.RetentionWarning)
+<h2>Worker activity</h2>
+<div class="table-panel">
+    <table>
+        <thead><tr><th>Component</th><th>Last heartbeat</th><th>Last checkpoint advance</th><th>Pending without progress</th><th>Retries</th></tr></thead>
+        <tbody>
+            @foreach (var reader in Model.Pipeline.Distributor is null ? new[] { false } : new[] { true, false })
+            {
+                var pulse = reader ? status.Reader : status.Apply;
+                <tr>
+                    <th scope="row">@(reader ? "CDC reader" : Model.Pipeline.Distributor is null ? "Direct worker" : "Target apply")</th>
+                    <td>
+                        @if (pulse is not null)
+                        {
+                            <time datetime="@pulse.HeartbeatUtc.ToString("O")">@pulse.HeartbeatUtc.ToString("u")</time>
+                            @if (pulse.WaitingUntilUtc is { } next && next > DateTime.UtcNow)
+                            {
+                                <small>Next check by <time datetime="@next.ToString("O")">@next.ToString("u")</time></small>
+                            }
+                        }
+                        else { <span>Waiting</span> }
+                    </td>
+                    <td>
+                        @if (pulse?.ProgressUtc is { } progress)
+                        {
+                            <time datetime="@progress.ToString("O")">@progress.ToString("u")</time>
+                        }
+                        else { <span>-</span> }
+                    </td>
+                    <td>@(pulse?.StalledFor(DateTime.UtcNow) is { } stalled ? Display.Duration(stalled) : "-")</td>
+                    <td>@(reader ? status.ReaderRetries : status.ApplyRetries)</td>
+                </tr>
+            }
+        </tbody>
+    </table>
+</div>
+<h2>SQL Server CDC</h2>
+@if (status.Cdc is { } cdc)
 {
-    <p class="notice error" role="alert">The capture checkpoint is less than 30 minutes above the latest CDC low watermark. Check capture and cleanup immediately.</p>
+    <div class="metrics">
+        <div class="metric"><span>Database CDC</span><strong>@(cdc.Enabled switch { true => "Enabled", false => "Disabled", _ => "Unknown" })</strong></div>
+        <div class="metric"><span>Scan age</span><strong>@Display.Duration(cdc.ScanAge)</strong></div>
+        <div class="metric"><span>Capture latency</span><strong>@Display.Duration(cdc.CaptureLatency)</strong></div>
+        <div class="metric"><span>Sampled</span><time datetime="@cdc.CheckedAtUtc.ToString("O")">@cdc.CheckedAtUtc.ToString("u")</time></div>
+    </div>
+    @if (cdc.Issue is { } issue)
+    {
+        <p class="notice">@issue</p>
+    }
+}
+else
+{
+    <p class="muted">Waiting for the first read-only CDC check.</p>
 }
 @if (status.PendingAction is { } action)
 {

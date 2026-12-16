@@ -1,0 +1,39 @@
+@page
+@model AlertsModel
+@{
+    ViewData["Title"] = "Alerts";
+}
+<div class="page-heading">
+    <div>
+        <h1>Replication alerts</h1>
+        <p class="muted">Review active incidents, notification delivery and recent recoveries.</p>
+    </div>
+    @if (User.IsInRole("Admin"))
+    {
+        <div class="actions">
+            <a class="button" asp-page="/AlertPolicies">Alert policies</a>
+            @if (Model.Managed)
+            {
+                <a class="button primary" asp-page="/Notifications">Notifications</a>
+            }
+        </div>
+    }
+</div>
+@if (Model.Message is { } message)
+{
+    <p class="notice" role="status">@message</p>
+}
+@if (Model.Error is { } error)
+{
+    <p class="notice error" role="alert">@error</p>
+}
+@if (Model.Managed)
+{
+    <section id="alert-status" data-refresh-url="@Url.Page("/Alerts", "Status")">
+        <partial name="_Alerts" model="Model" />
+    </section>
+}
+else
+{
+    <p class="notice">Incident history and notifications require a shared PostgreSQL control database. Review current status on the <a asp-page="/Index">pipelines dashboard</a>.</p>
+}

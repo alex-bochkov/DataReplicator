@@ -1,0 +1,103 @@
+@page
+@model NotificationsModel
+@{
+    ViewData["Title"] = "Notifications";
+}
+<div class="page-heading">
+    <div>
+        <h1>Notifications</h1>
+        <p class="muted">Choose where to send incident, escalation and recovery messages for all pipelines.</p>
+    </div>
+    <a asp-page="/Alerts">View alerts</a>
+</div>
+@if (Model.Message is { } message)
+{
+    <p class="notice" role="status">@message</p>
+}
+@if (!Model.Managed)
+{
+    <p class="notice">Notification delivery requires a shared control database.</p>
+    return;
+}
+<div asp-validation-summary="All" class="errors" role="alert"></div>
+<form method="post" class="stack">
+    <fieldset class="panel mapping stack">
+        <legend>Email</legend>
+        <label class="check"><input asp-for="Input.EmailEnabled" /> Enable email notifications</label>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="Input.SmtpHost">SMTP server</label>
+                <input asp-for="Input.SmtpHost" maxlength="253" placeholder="smtp.example.com" />
+            </div>
+            <div class="stack">
+                <label asp-for="Input.SmtpPort">Port</label>
+                <input asp-for="Input.SmtpPort" type="number" min="1" max="65535" required />
+            </div>
+        </div>
+        <small>Use a relay that supports STARTTLS and has a trusted server certificate.</small>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="Input.EmailFrom">From</label>
+                <input asp-for="Input.EmailFrom" type="email" maxlength="320" placeholder="replication@example.com" />
+            </div>
+            <div class="stack">
+                <label asp-for="Input.EmailTo">Recipients</label>
+                <input asp-for="Input.EmailTo" type="email" multiple maxlength="4096" placeholder="dba@example.com, oncall@example.com" />
+                <small>Enter up to 50 comma-separated email addresses.</small>
+            </div>
+        </div>
+        <div class="fields">
+            <div class="stack">
+                <label asp-for="Input.SmtpUser">SMTP account</label>
+                <input asp-for="Input.SmtpUser" autocomplete="off" maxlength="512" />
+            </div>
+            <div class="stack">
+                <label for="smtp-password">SMTP password</label>
+                <input id="smtp-password" name="Input.SmtpPassword" type="password" autocomplete="new-password" maxlength="4096"
+                       placeholder="@(Model.HasPassword ? "Saved password" : "")" />
+            </div>
+        </div>
+        <small>Leave both fields blank for an anonymous relay. A blank password keeps the saved password for the same server, port and account.</small>
+    </fieldset>
+    <fieldset class="panel mapping stack">
+        <legend>HTTPS webhook</legend>
+        <label class="check"><input asp-for="Input.WebhookEnabled" /> Enable webhook notifications</label>
+        <div class="fields">
+            <div class="stack">
+                <label for="webhook-url">HTTPS endpoint</label>
+                <input id="webhook-url" name="Input.WebhookUrl" type="password" autocomplete="new-password" maxlength="4096"
+                       placeholder="@(Model.WebhookEnabled ? "Saved URL" : "https://example.com/alerts")" />
+            </div>
+            <div class="stack">
+                <label for="webhook-token">Bearer token (optional)</label>
+                <input id="webhook-token" name="Input.WebhookToken" type="password" autocomplete="new-password" maxlength="4096"
+                       placeholder="@(Model.HasToken ? "Saved token" : "")" />
+            </div>
+        </div>
+        <small>Blank fields keep the saved URL and token. Enter the token again when changing the URL. A new URL with a blank token receives requests without a bearer token.</small>
+        <details>
+            <summary>Webhook format</summary>
+            <p>Accept a JSON POST with fields <code>eventId</code>, <code>incidentId</code>, <code>pipeline</code>,
+                <code>rule</code>, <code>severity</code>, <code>transition</code>, <code>detail</code> and
+                <code>occurredAtUtc</code>. Use the <code>Idempotency-Key</code> header to deduplicate retries.
+                Return an HTTP 2xx response within 15 seconds. Redirects are disabled.</p>
+        </details>
+    </fieldset>
+    <p class="muted small">Disabling a channel removes its stored secrets, including the webhook URL.</p>
+    <button class="primary" type="submit">Save notifications</button>
+</form>
+@if (Model.EmailEnabled || Model.WebhookEnabled)
+{
+    <h2>Test saved channels</h2>
+    <p class="muted">Each test sends a real message using the last saved settings.</p>
+    <form method="post" asp-page-handler="Test" class="actions inset">
+        @if (Model.EmailEnabled)
+        {
+            <button type="submit" name="channel" value="Email">Send test email</button>
+        }
+        @if (Model.WebhookEnabled)
+        {
+            <button type="submit" name="channel" value="Webhook">Send test webhook</button>
+        }
+    </form>
+}

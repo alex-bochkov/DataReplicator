@@ -17,6 +17,26 @@ public sealed record TableProgress(
     string Name, long? Copied = null, int? Pending = null, string? MinimumLsn = null,
     string? LastAppliedLsn = null, TableValidation? Validation = null);
 
+// Heartbeats come from the worker itself. A healthy idle poll need not move
+// an LSN, and the scheduler publishing this view must never advance a pulse.
+public sealed record WorkerPulse(DateTime HeartbeatUtc, DateTime? ProgressUtc = null,
+    DateTime? WaitingUntilUtc = null, DateTime? PendingSinceUtc = null)
+{
+    public TimeSpan HeartbeatAge(DateTime nowUtc) => Age(nowUtc, WaitingUntilUtc ?? HeartbeatUtc);
+
+    public TimeSpan? StalledFor(DateTime nowUtc) => PendingSinceUtc is { } start
+        ? Age(nowUtc, ProgressUtc is { } progress && progress > start ? progress : start)
+        : null;
+
+    private static TimeSpan Age(DateTime now, DateTime since) => now > since ? now - since : TimeSpan.Zero;
+
+    internal static WorkerPulse Beat(WorkerPulse? last, DateTime now, TimeSpan? wait = null) =>
+        new(now, last?.ProgressUtc, now + wait, last?.PendingSinceUtc);
+
+    internal static WorkerPulse Observe(WorkerPulse? last, DateTime now, bool advanced, bool behind) =>
+        new(now, advanced ? now : last?.ProgressUtc, null, behind ? last?.PendingSinceUtc ?? now : null);
+}
+
 public sealed record PipelineView(
     PipelinePhase Phase, string? Detail, string? Checkpoint = null, string? CaptureHead = null,
     TimeSpan? CaptureLag = null, TimeSpan? ApplyLag = null, bool Paused = false,
@@ -26,28 +46,84 @@ public sealed record PipelineView(
     string? CaptureOwner = null, string? ApplyOwner = null, long? BacklogBytes = null,
     TimeSpan? RetentionMargin = null, TimeSpan? DistributionLag = null, long? CapacityBytes = null)
 {
+    public CdcHealth? Cdc { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string[]? Warnings { get; init; }
+    public WorkerPulse? Reader { get; init; }
+    public WorkerPulse? Apply { get; init; }
+    public int ReaderRetries { get; init; }
+    public int ApplyRetries { get; init; }
+    public bool ReaderDistributorOffline { get; init; }
+    public bool ApplyDistributorOffline { get; init; }
+    public bool CaptureIntegrityFailure { get; init; }
+    public bool ApplyIntegrityFailure { get; init; }
+    public DateTime? BacklogSinceUtc { get; init; }
+    // Capture head age grows on idle sources. Only add measured CDC latency.
+    public TimeSpan? EndToEndLag => ApplyLag + (DistributionLag ?? TimeSpan.Zero)
+        + (Cdc?.CaptureLatency ?? TimeSpan.Zero);
+
     public bool CapacityWarning => CapacityBytes is > 0 && BacklogBytes >= CapacityBytes * 0.8;
     public bool RetentionWarning => RetentionMargin is { TotalMinutes: < 30 } &&
         (DistributionLag ?? ApplyLag) is { TotalMinutes: >= 1 };
-    public bool HasAlert => CaptureError is not null || Error is not null || CapacityWarning || RetentionWarning
+    public bool HasAlert => CaptureError is not null || Error is not null
+        || (Warnings is null ? CapacityWarning || RetentionWarning ||
+            (Phase == PipelinePhase.Streaming && !Paused && ApplyLag is { TotalSeconds: >= 60 }) : Warnings.Length > 0)
         || Phase is PipelinePhase.Retrying or PipelinePhase.ReinitializationRequired or PipelinePhase.Waiting
         || Tables?.Any(t => t.Validation is { Matches: false }) == true;
     public bool IsBusy => PendingAction is not null || Phase is PipelinePhase.Loading or PipelinePhase.CatchingUp
         or PipelinePhase.Publishing or PipelinePhase.Validating;
 }
 
-internal sealed class PipelineRun(PipelineDefinition definition)
+internal sealed class PipelineRun(PipelineDefinition definition, TimeProvider? clock = null)
 {
     private readonly object gate = new();
     private readonly Channel<PipelineAction> actions = Channel.CreateBounded<PipelineAction>(1);
     private PipelineView view = new(PipelinePhase.Waiting, null,
         Tables: definition.Tables.Select(table => new TableProgress(table.TargetName)).ToArray());
-    private volatile Position? captureHead;
-    private volatile Position? lastCheckpoint;
+    // Both positions are observed under gate. The target consumes the distributor
+    // checkpoint, or the SQL Server capture head in direct mode.
+    private Position? available;
+    private Position? lastCheckpoint;
+    private DateTime UtcNow => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
 
     public PipelineView View => Volatile.Read(ref view);
     public bool HasPending => actions.Reader.TryPeek(out _);
     public ChannelReader<PipelineAction> Actions => actions.Reader;
+
+    public void BeatReader(TimeSpan? wait = null) => Update(current => current with
+    {
+        Reader = WorkerPulse.Beat(current.Reader, UtcNow, wait)
+    });
+
+    public void BeatApply(TimeSpan? wait = null) => Update(current => current with
+    {
+        Apply = WorkerPulse.Beat(current.Apply, UtcNow, wait)
+    });
+
+    public void ReaderWaiting(bool blocked) => Update(current => current with
+    {
+        Reader = WorkerPulse.Observe(current.Reader, UtcNow, advanced: false, behind: blocked),
+        ReaderDistributorOffline = false,
+        CaptureError = blocked ? current.CaptureError : null,
+        CaptureIntegrityFailure = blocked && current.CaptureIntegrityFailure,
+        ReaderRetries = blocked ? current.ReaderRetries : 0
+    });
+
+    private PipelineView ObserveApply(PipelineView current, Position? checkpoint)
+    {
+        var now = UtcNow;
+        var streaming = current.Phase == PipelinePhase.Streaming;
+        var advanced = lastCheckpoint is not null && checkpoint?.Lsn > lastCheckpoint.Lsn;
+        lastCheckpoint = checkpoint;
+        return current with
+        {
+            ApplyLag = Lag(available?.SourceTime, checkpoint?.SourceTime),
+            Apply = WorkerPulse.Observe(current.Apply, now, advanced, streaming && available?.Lsn > checkpoint?.Lsn),
+            // Only a fresh queue read can confirm that the backlog drained.
+            // Reaching the previous window's high watermark is not sufficient.
+            BacklogSinceUtc = streaming && current.Backlog > 0 ? current.BacklogSinceUtc ?? now : null
+        };
+    }
 
     public bool Queue(PipelineAction action)
     {
@@ -96,12 +172,12 @@ internal sealed class PipelineRun(PipelineDefinition definition)
     });
 
     public void SetActionError(string error) => Update(current => current with { ActionError = error });
-    public void SetPhase(PipelinePhase phase, string? detail) => Update(current => current with { Phase = phase, Detail = detail });
+    public void SetPhase(PipelinePhase phase, string? detail) => Update(current =>
+        ObserveApply(current with { Phase = phase, Detail = detail }, lastCheckpoint));
 
     public void SetState(PipelineState state)
     {
         observedState = state;
-        lastCheckpoint = state.Checkpoint;
         var phase = state.ReinitializeReason is not null ? PipelinePhase.ReinitializationRequired
             : state.Paused ? PipelinePhase.Paused
             : state.Checkpoint is null ? PipelinePhase.AwaitingSnapshot
@@ -112,12 +188,11 @@ internal sealed class PipelineRun(PipelineDefinition definition)
             PipelinePhase.AwaitingSnapshot => "Initialize from a consistent SQL Server snapshot.",
             _ => null
         };
-        Update(current => current with
+        Update(current => ObserveApply(current with
         {
             Phase = phase,
             Detail = detail,
             Checkpoint = state.Checkpoint?.Lsn.ToString(),
-            ApplyLag = Lag(captureHead?.SourceTime, state.Checkpoint?.SourceTime),
             Paused = state.Paused,
             AppliedAt = state.AppliedAt,
             ValidatedAt = state.ValidatedAt,
@@ -128,38 +203,59 @@ internal sealed class PipelineRun(PipelineDefinition definition)
                 Validation = state.Validation.ElementAtOrDefault(index) is { } result && result.Table == table.Name
                     ? result : null
             }).ToArray()
-        });
+        }, state.Checkpoint));
     }
 
     public void SetApplyOwner(string owner) => Update(current => current with { ApplyOwner = owner });
-    public void SetCaptureError(string? error) => Update(current => current with { CaptureError = error });
-
-    public void SetStream(StreamState state) => Update(current => current with
+    public void SetCaptureFailure(Exception error) => Update(current => current with
     {
-        DistributedThrough = state.Captured.Lsn.ToString(), Backlog = state.Backlog, CapturedAt = state.CapturedAt,
-        CaptureOwner = state.Owner, BacklogBytes = state.Bytes,
-        ApplyLag = Lag(captureHead?.SourceTime ?? state.Captured.SourceTime, lastCheckpoint?.SourceTime)
+        ReaderDistributorOffline = error is DistributorUnavailableException,
+        CaptureError = ReplicationErrors.Describe(error),
+        CaptureIntegrityFailure = current.CaptureIntegrityFailure || error is ReinitializationRequiredException
+            || IsIntegrityError(error),
+        ReaderRetries = Math.Min(1000, current.ReaderRetries + 1)
     });
 
-    public void SetCaptured(CapturePlan plan, CdcWindow window)
+    public void SetStream(StreamState state, bool fromReader = false) => Update(current =>
     {
-        captureHead = window.Head;
-        Update(current => current with
+        // A subscriber read can finish after a newer publisher commit.
+        if (state.Captured.Lsn < available?.Lsn) return current;
+        available = state.Captured;
+        var next = current with
         {
+            DistributedThrough = state.Captured.Lsn.ToString(), Backlog = state.Backlog, CapturedAt = state.CapturedAt,
+            CaptureOwner = state.Owner, BacklogBytes = state.Bytes,
+            ApplyLag = Lag(available.SourceTime, lastCheckpoint?.SourceTime)
+        };
+        // A responsive publisher must not keep an unresponsive subscriber green.
+        return fromReader ? next : ObserveApply(next, lastCheckpoint);
+    });
+
+    public void SetCaptured(CapturePlan plan, CdcWindow window, Position previous, bool fromReader = true) => Update(current =>
+    {
+        if (window.Through.Lsn < available?.Lsn) return current;
+        available = window.Through;
+        return current with
+        {
+            Reader = fromReader ? WorkerPulse.Observe(current.Reader, UtcNow,
+                window.Through.Lsn > previous.Lsn, window.Through.Lsn < window.Head.Lsn) : current.Reader,
+            ReaderRetries = 0, CaptureIntegrityFailure = false, ReaderDistributorOffline = false,
             CaptureHead = window.Head.Lsn.ToString(), CaptureLag = Lag(window.SourceNow, window.Head.SourceTime),
             CaptureError = null, CaptureOwner = Environment.MachineName, DistributedThrough = window.Through.Lsn.ToString(),
             RetentionMargin = Lag(window.Through.SourceTime, window.RetentionStart),
             DistributionLag = Lag(window.Head.SourceTime, window.Through.SourceTime),
-            ApplyLag = Lag(window.Head.SourceTime, lastCheckpoint?.SourceTime),
+            ApplyLag = Lag(available.SourceTime, lastCheckpoint?.SourceTime),
             Tables = current.Tables!.Select((table, index) => table with
             {
                 MinimumLsn = window.Min[plan.Tables[index].Source.CaptureInstance].ToString()
             }).ToArray()
-        });
-    }
+        };
+    });
 
     public void StartLoad() => Update(current => current with
     {
+        Apply = WorkerPulse.Observe(current.Apply, UtcNow, advanced: false, behind: false),
+        BacklogSinceUtc = null,
         Phase = PipelinePhase.Loading,
         Detail = "Copying a transactionally consistent SQL Server snapshot into PostgreSQL staging.",
         Tables = current.Tables!.Select(table => table with { Copied = null, Pending = null }).ToArray()
@@ -167,45 +263,60 @@ internal sealed class PipelineRun(PipelineDefinition definition)
 
     public void SetWindow(BoundPipeline bound, CdcWindow window, bool showPending = true)
     {
-        captureHead = window.Head;
-        Update(current => current with
+        // A private staging window must not replace the live publisher's metrics.
+        if (definition.Distributor is not null)
         {
-            RetentionMargin = Lag(lastCheckpoint?.SourceTime, window.RetentionStart),
-            CaptureHead = window.Head.Lsn.IsZero ? null : window.Head.Lsn.ToString(),
-            CaptureLag = Lag(window.SourceNow, window.Head.SourceTime),
-            ApplyLag = Lag(window.Head.SourceTime, lastCheckpoint?.SourceTime),
-            Tables = current.Tables!.Select((table, index) => table with
+            BeatApply();
+            return;
+        }
+        Update(current =>
+        {
+            available = window.Head;
+            return ObserveApply(current with
             {
-                MinimumLsn = window.Min[bound.Tables[index].Source.CaptureInstance].ToString(),
-                Pending = showPending ? window.ChangeCounts[index] : null
-            }).ToArray()
+                RetentionMargin = Lag(lastCheckpoint?.SourceTime, window.RetentionStart),
+                CaptureHead = window.Head.Lsn.IsZero ? null : window.Head.Lsn.ToString(),
+                CaptureLag = Lag(window.SourceNow, window.Head.SourceTime),
+                Tables = current.Tables!.Select((table, index) => table with
+                {
+                    MinimumLsn = window.Min[bound.Tables[index].Source.CaptureInstance].ToString(),
+                    Pending = showPending ? window.ChangeCounts[index] : null
+                }).ToArray()
+            }, lastCheckpoint);
         });
     }
 
     public void SetCopied(BoundTable table, long count) => Update(current => current with
     {
+        Apply = WorkerPulse.Beat(current.Apply, UtcNow),
         Tables = current.Tables!.Select((progress, index) =>
             index == table.Index ? progress with { Copied = count } : progress).ToArray()
     });
 
     public void SetApplied(Position position, IReadOnlyList<Change> changes)
     {
-        lastCheckpoint = position;
         var applied = changes.GroupBy(change => change.TableIndex).ToDictionary(group => group.Key, group => group.Count());
-        Update(current => current with
+        Update(current => ObserveApply(current with
         {
             Checkpoint = position.Lsn.ToString(),
-            ApplyLag = Lag(captureHead?.SourceTime, position.SourceTime),
-            AppliedAt = DateTime.UtcNow,
-            Error = null,
+            AppliedAt = UtcNow,
+            Error = null, ApplyRetries = 0, ApplyIntegrityFailure = false, ApplyDistributorOffline = false,
             FailedLsn = null,
             Tables = current.Tables!.Select((table, index) => applied.TryGetValue(index, out var count)
                 ? table with { LastAppliedLsn = position.Lsn.ToString(), Pending = Math.Max(0, (table.Pending ?? 0) - count) }
                 : table).ToArray()
-        });
+        }, position));
     }
 
-    public void ClearFailure() => Update(current => current with { Error = null, FailedLsn = null });
+    public void ClearFailure() => Update(current => current with
+    {
+        Error = null, FailedLsn = null, ApplyRetries = 0, ApplyIntegrityFailure = false, ApplyDistributorOffline = false
+    });
+
+    public void ClearRetries() => Update(current => current with { ApplyRetries = 0, ApplyDistributorOffline = false });
+
+    private static bool IsIntegrityError(Exception error) =>
+        error is DataIntegrityException or TransactionApplyException { InnerException: DataIntegrityException };
 
     public void SetFailure(Exception exception, bool reinitialize, bool fromAction)
     {
@@ -213,6 +324,9 @@ internal sealed class PipelineRun(PipelineDefinition definition)
         Update(current => current with
         {
             Phase = reinitialize ? PipelinePhase.ReinitializationRequired : PipelinePhase.Retrying,
+            ApplyDistributorOffline = exception is DistributorUnavailableException,
+            ApplyRetries = reinitialize ? 0 : Math.Min(1000, current.ApplyRetries + 1),
+            ApplyIntegrityFailure = current.ApplyIntegrityFailure || IsIntegrityError(exception),
             Detail = reinitialize ? error : null,
             Error = error,
             FailedLsn = exception is TransactionApplyException failure ? failure.Lsn.ToString() : null,
@@ -234,7 +348,7 @@ internal sealed class PipelineRun(PipelineDefinition definition)
 
 public sealed class PipelineWorker(
     PipelineCatalog catalog, ReplicationEngine engine, IOptions<ReplicationOptions> options, ILogger<PipelineWorker> logger,
-    ControlPlane? control = null)
+    ControlPlane? control = null, CdcHealthMonitor? cdc = null)
     : BackgroundService
 {
     private readonly ConcurrentDictionary<Guid, PipelineRun> runs = new();
@@ -246,9 +360,32 @@ public sealed class PipelineWorker(
     public bool IsLeader => leader;
     public bool IsHealthy => Interlocked.Read(ref refreshed) is var stamp && stamp != 0
         && Environment.TickCount64 - stamp < 15000;
-    public bool ReplicationHealthy => IsHealthy && catalog.All.All(p => !View(p).HasAlert);
+    private long lastEvaluation;
+    private volatile bool incidentsOpen;
+    internal void RecordEvaluation(bool recent, bool open)
+    {
+        incidentsOpen = open;
+        Interlocked.Exchange(ref lastEvaluation, recent ? Environment.TickCount64 : 0);
+    }
+
+    public bool MonitoringHealthy => IsHealthy && (control?.IsManaged != true ||
+        (Interlocked.Read(ref lastEvaluation) is var checkedAt && checkedAt != 0 &&
+            Environment.TickCount64 - checkedAt < 20000));
+    public bool ReplicationHealthy => IsHealthy && !incidentsOpen &&
+        (catalog.All.Count == 0 || MonitoringHealthy && catalog.All.All(p => !View(p).HasAlert));
 
     public PipelineView View(PipelineDefinition definition)
+    {
+        var view = Snapshot(definition);
+        var alerts = AlertRules.Evaluate(definition, view, options.Value.Alerts, DateTime.UtcNow);
+        return view with
+        {
+            Warnings = alerts.Where(a => a.Severity is not null && a.Duration is null)
+                .Select(a => a.Rule).ToArray()
+        };
+    }
+
+    internal PipelineView Snapshot(PipelineDefinition definition)
     {
         if (!leader && control?.IsManaged == true && remote.TryGetValue(definition.Id, out var status)) return status;
         var first = definition.Distributor is null ? null : catalog.All.FirstOrDefault(p =>
@@ -256,15 +393,17 @@ public sealed class PipelineWorker(
         return LocalView(definition, first);
     }
 
-    private PipelineView LocalView(PipelineDefinition definition, PipelineDefinition? first)
+    internal PipelineView LocalView(PipelineDefinition definition, PipelineDefinition? first)
     {
-        var local = RunFor(definition).View;
+        var local = RunFor(definition).View with { Cdc = cdc?.Get(definition.Source) };
         if (definition.Distributor is null) return local;
         local = local with { CapacityBytes = options.Value.DistributorLimitMiB * 1024L * 1024 };
         if (first is null || first.Id == definition.Id) return local;
         var capture = RunFor(first).View;
         return local with
         {
+            ReaderDistributorOffline = capture.ReaderDistributorOffline,
+            Reader = capture.Reader, ReaderRetries = capture.ReaderRetries, CaptureIntegrityFailure = capture.CaptureIntegrityFailure,
             CaptureError = capture.CaptureError, CaptureLag = capture.CaptureLag, CaptureHead = capture.CaptureHead,
             CaptureOwner = capture.CaptureOwner, DistributedThrough = capture.DistributedThrough,
             RetentionMargin = capture.RetentionMargin, DistributionLag = capture.DistributionLag,
@@ -382,6 +521,13 @@ public sealed class PipelineWorker(
                     if (leader)
                     {
                         active ??= CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                        // Guid.Empty is reserved and cannot be a pipeline or stream ID.
+                        if (cdc is not null && (!workers.TryGetValue((Guid.Empty, true), out var probes) || probes.IsCompleted))
+                        {
+                            if (probes?.Exception is { } failure)
+                                logger.LogWarning("Restarting CDC monitor ({Type}).", failure.GetBaseException().GetType().Name);
+                            workers[(Guid.Empty, true)] = cdc.RunAsync(catalog, active.Token);
+                        }
                         foreach (var pipeline in catalog.All)
                             Supervise((pipeline.Id, false), pipeline, workers, active.Token);
                         foreach (var pipeline in catalog.All.Where(p => p.Distributor is not null).DistinctBy(p => p.EffectiveStreamId))
@@ -418,34 +564,36 @@ public sealed class PipelineWorker(
     private async Task CaptureLoopAsync(PipelineDefinition pipeline, CancellationToken token)
     {
         var run = RunFor(pipeline);
-        var failures = 0;
         while (!token.IsCancellationRequested)
         {
+            run.BeatReader();
             try
             {
                 var backlog = await engine.CaptureAsync(pipeline, run, token);
-                failures = 0;
                 if (backlog) continue;
             }
             catch (Exception error) when (!token.IsCancellationRequested)
             {
-                failures = Math.Min(5, failures + 1);
-                var message = ReplicationErrors.Describe(error);
-                run.SetCaptureError(message);
-                logger.LogWarning("Capture {Id} failed ({Type}). {Error}", pipeline.EffectiveStreamId, error.GetType().Name, message);
+                run.SetCaptureFailure(error);
+                logger.LogWarning("Capture {Id} failed ({Type}). {Error}", pipeline.EffectiveStreamId, error.GetType().Name, run.View.CaptureError);
             }
-            await Task.Delay(TimeSpan.FromSeconds(Math.Min(300, options.Value.PollSeconds * (1 << failures))), token);
+            var wait = PollDelay(run.View.ReaderRetries);
+            run.BeatReader(wait);
+            await Task.Delay(wait, token);
         }
     }
+
+    private TimeSpan PollDelay(int failures) =>
+        TimeSpan.FromSeconds(Math.Min(300, options.Value.PollSeconds * (1 << Math.Min(5, failures))));
 
     private async Task WorkAsync(PipelineDefinition pipeline, CancellationToken token)
     {
         var run = RunFor(pipeline);
-        var failures = 0;
         try
         {
             while (!token.IsCancellationRequested)
             {
+                run.BeatApply();
                 var action = run.BeginAction();
                 bool backlog;
                 try
@@ -467,11 +615,13 @@ public sealed class PipelineWorker(
                     }
                 }
 
-                failures = run.View.Phase == PipelinePhase.Retrying ? Math.Min(failures + 1, 5) : 0;
+                if (run.View.Phase != PipelinePhase.Retrying && run.View.ApplyRetries > 0) run.ClearRetries();
                 if (!backlog)
                 {
                     using var delay = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    delay.CancelAfter(TimeSpan.FromSeconds(Math.Min(300, options.Value.PollSeconds * (1 << failures))));
+                    var wait = PollDelay(run.View.ApplyRetries);
+                    run.BeatApply(wait);
+                    delay.CancelAfter(wait);
                     try
                     {
                         await run.Actions.WaitToReadAsync(delay.Token);

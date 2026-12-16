@@ -223,7 +223,7 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         var prior = stream.Captured.Lsn;
         if (window.Through.Lsn == prior && window.Transactions.Count == 0) return;
         if (window.Through.Lsn <= prior || window.Head.Lsn < window.Through.Lsn)
-            throw new ReplicationException("Invalid distributor capture range.");
+            throw new DataIntegrityException("Invalid distributor capture range.");
 
         // CDC LSNs are sparse. A watermark closes a window ending in unmapped
         // changes. The predecessor allows subscribers to detect holes on replay.
@@ -236,7 +236,7 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         foreach (var item in commits)
         {
             if (item.Position.Lsn <= prior || item.Position.Lsn > window.Through.Lsn)
-                throw new ReplicationException("Unordered distributor commit.");
+                throw new DataIntegrityException("Unordered distributor commit.");
             var payload = TransactionCodec.Encode(item);
             total += payload.Length;
             if (stream.Bytes + total > capacity)
@@ -296,14 +296,18 @@ internal sealed class PostgresDistributor(NpgsqlConnection db, PipelineDefinitio
         command.Parameters.AddWithValue("through", through.ToArray());
         await using var row = await command.ExecuteReaderAsync(token);
         if (!await row.ReadAsync(token) || row.IsDBNull(1) || row.IsDBNull(2))
-            throw new ReplicationException("The distributor is missing a required commit. Restore the stream before resuming.");
+            throw new DataIntegrityException("The distributor is missing a required commit. Restore the stream before resuming.");
         var lsn = new Lsn(row.GetFieldValue<byte[]>(0));
         var previous = new Lsn(row.GetFieldValue<byte[]>(1));
         var payload = row.GetFieldValue<byte[]>(2);
         // A subscriber's initial snapshot or validation marker may lie between
         // two stored commits. A predecessor above the checkpoint means a hole.
         if (previous > after || !CryptographicOperations.FixedTimeEquals(Digest(previous, payload), row.GetFieldValue<byte[]>(3)))
-            throw new TransactionApplyException(lsn, new ReplicationException("Distributor sequence or checksum mismatch. The checkpoint was preserved."));
-        return TransactionCodec.Decode(payload, bound, lsn);
+            throw new TransactionApplyException(lsn, new DataIntegrityException("Distributor sequence or checksum mismatch. The checkpoint was preserved."));
+        try { return TransactionCodec.Decode(payload, bound, lsn); }
+        catch (ReplicationException error)
+        {
+            throw new TransactionApplyException(lsn, new DataIntegrityException(error.Message));
+        }
     }
 }

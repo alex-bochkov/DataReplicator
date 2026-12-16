@@ -52,6 +52,15 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
     public bool Ready => IsManaged ? snapshot.Revision > 0 : Value.OperatorPassword is { Length: >= 16 and <= 512 };
     public Guid NodeId => node?.Id ?? Guid.Empty;
     public ReplicationOptions Value => snapshot.Catalog.Settings;
+    internal (long Revision, ReplicationOptions Settings) MonitoringSettings
+    {
+        get
+        {
+            var current = snapshot;
+            return (current.Revision, current.Catalog.Settings);
+        }
+    }
+
     internal IReadOnlyList<PipelineDefinition> Definitions => snapshot.Catalog.Pipelines;
 
     public string? Authenticate(string password)
@@ -127,7 +136,7 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
                     CREATE TABLE data_replicator_control.audit (
                         event_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, occurred_at timestamptz DEFAULT now(),
                         node_id uuid NOT NULL, revision bigint NOT NULL, operation text NOT NULL);
-                    """, db, tx);
+                    """ + AlertStore.Ddl, db, tx);
                 await create.ExecuteNonQueryAsync(token);
                 await using var insert = new NpgsqlCommand("""
                     INSERT INTO data_replicator_control.catalog (site, salt, revision, payload) VALUES ($1,$2,1,$3)
@@ -372,6 +381,22 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
         return string.Equals(prior.DataSource, next.DataSource, StringComparison.OrdinalIgnoreCase) && prior.Database == next.Database;
     }
 
+    public Task SaveAlertsAsync(AlertPolicy settings, CancellationToken token) =>
+        AccessAsync("Update alert policies", catalog => catalog with
+        {
+            Settings = catalog.Settings with { Alerts = settings }
+        }, token);
+
+    public Task SaveNotificationsAsync(NotificationSettings settings, CancellationToken token) =>
+        AccessAsync("Update notification channels", catalog => catalog with
+        {
+            Settings = catalog.Settings with
+            {
+                Notifications = settings.MergeSecrets(catalog.Settings.Notifications),
+                NotificationRevision = Guid.NewGuid()
+            }
+        }, token);
+
     public Task SaveSettingsAsync(ReplicationOptions settings, CancellationToken token) =>
         AccessAsync("Update replication limits", catalog => catalog with
         {
@@ -462,6 +487,8 @@ public sealed class ControlPlane : IOptions<ReplicationOptions>
     private static void Check(Catalog catalog)
     {
         if (!ReplicationOptions.Valid(catalog.Settings)) throw new ReplicationException("Check replication intervals and window limits.");
+        catalog.Settings.Alerts.Validate();
+        catalog.Settings.Notifications.Validate();
         PipelineCatalog.ValidateCatalog(catalog.Pipelines, catalog.Settings);
     }
 
