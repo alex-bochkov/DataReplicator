@@ -112,10 +112,10 @@ internal static class ClusterRuntime
         var claimed = new Dictionary<Guid, PipelineAction>();
         if (updates.Count == 0) return claimed;
 
-        // Npgsql sends this entire batch in one round trip and one implicit transaction.
-        // A completed command can only clear a dispatched request. The separate claim
-        // returns only rows transitioning from queued to dispatched in this transaction.
-        await using var batch = new NpgsqlBatch(db);
+        // SET LOCAL needs an explicit transaction. Keep status, completion and
+        // dispatch together and return claims only after their commit succeeds.
+        await using var tx = await db.BeginTransactionAsync(token);
+        await using var batch = new NpgsqlBatch(db, tx);
         batch.BatchCommands.Add(new NpgsqlBatchCommand("SET LOCAL synchronous_commit = on"));
         var publish = new NpgsqlBatchCommand("""
             INSERT INTO data_replicator_control.runtime AS r(pipeline_id, node_id, updated_at, status)
@@ -143,9 +143,12 @@ internal static class ClusterRuntime
         claim.Parameters.AddWithValue(updates.Where(u => !u.Completed && !u.View.IsBusy).Select(u => u.Pipeline).ToArray());
         batch.BatchCommands.Add(claim);
 
-        await using var rows = await batch.ExecuteReaderAsync(token);
-        while (await rows.ReadAsync(token))
-            claimed.Add(rows.GetGuid(0), Enum.Parse<PipelineAction>(rows.GetString(1)));
+        await using (var rows = await batch.ExecuteReaderAsync(token))
+        {
+            while (await rows.ReadAsync(token))
+                claimed.Add(rows.GetGuid(0), Enum.Parse<PipelineAction>(rows.GetString(1)));
+        }
+        await tx.CommitAsync(token);
         return claimed;
     }
 

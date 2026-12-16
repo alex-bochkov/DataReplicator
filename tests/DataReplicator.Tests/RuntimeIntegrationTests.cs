@@ -10,6 +10,61 @@ public sealed class RuntimeIntegrationTests
     public static bool Configured => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DR_TEST_POSTGRES"));
 
     [Fact(Skip = "Requires disposable PostgreSQL", SkipUnless = nameof(Configured))]
+    public Task SchedulerPublishesAndClaimsOnlyAfterSynchronousCommit() =>
+        WithDatabase(async (db, _, token) =>
+        {
+            async Task Execute(string sql)
+            {
+                await using var command = new NpgsqlCommand(sql, db);
+                await command.ExecuteNonQueryAsync(token);
+            }
+
+            await Execute("CREATE SCHEMA data_replicator_control");
+            await ClusterRuntime.EnsureAsync(db, token);
+            var pipeline = Guid.NewGuid();
+            var node = Guid.NewGuid();
+            var view = new PipelineView(PipelinePhase.Streaming, null, Checkpoint: "0x1");
+            await using (var seed = new NpgsqlCommand(
+                "INSERT INTO data_replicator_control.runtime(pipeline_id, action) VALUES ($1, 'Initialize')", db))
+            {
+                seed.Parameters.AddWithValue(pipeline);
+                await seed.ExecuteNonQueryAsync(token);
+            }
+
+            // Require durability for each write even though the session defaults to off.
+            // Reject the claim at COMMIT, after PostgreSQL has returned the claimed row.
+            await Execute("""
+                SET synchronous_commit = off;
+                ALTER TABLE data_replicator_control.runtime ADD CONSTRAINT durable_writes
+                    CHECK (current_setting('synchronous_commit') = 'on') NOT VALID;
+                CREATE FUNCTION reject_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'Rejected claim at commit'; END $$;
+                CREATE CONSTRAINT TRIGGER reject_claim AFTER UPDATE ON data_replicator_control.runtime
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.dispatched)
+                    EXECUTE FUNCTION reject_claim();
+                """);
+            var notices = new List<string>();
+            db.Notice += (_, e) => notices.Add(e.Notice.MessageText);
+            var failure = await Assert.ThrowsAsync<PostgresException>(() =>
+                ClusterRuntime.PublishAsync(db, pipeline, node, view, false, token));
+            Assert.Equal("Rejected claim at commit", failure.MessageText);
+            await using var check = new NpgsqlCommand("""
+                SELECT status IS NULL AND node_id IS NULL AND NOT dispatched AND action = 'Initialize'
+                    AND current_setting('synchronous_commit') = 'off'
+                FROM data_replicator_control.runtime
+                """, db);
+            Assert.Equal(true, await check.ExecuteScalarAsync(token));
+
+            await Execute("DROP TRIGGER reject_claim ON data_replicator_control.runtime");
+            Assert.Equal(PipelineAction.Initialize, await ClusterRuntime.PublishAsync(db, pipeline, node, view, false, token));
+            Assert.Null(await ClusterRuntime.PublishAsync(db, pipeline, node, view, false, token));
+            Assert.Equal("0x1", (await ClusterRuntime.ReadAsync(db, token))[pipeline].Checkpoint);
+            await using var setting = new NpgsqlCommand("SHOW synchronous_commit", db);
+            Assert.Equal("off", await setting.ExecuteScalarAsync(token));
+            Assert.Empty(notices);
+        });
+
+    [Fact(Skip = "Requires disposable PostgreSQL", SkipUnless = nameof(Configured))]
     public Task SchedulerTakeoverPreservesControlRequestsWithoutRepeatingSnapshots() =>
         WithDatabase(async (db, connectionString, token) =>
         {
