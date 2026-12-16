@@ -215,7 +215,22 @@ def switch_ag(a, b, listener, pipe):
     print("Matched AG identity, database family and recovery fork after promotion")
     sql(a, "ALTER AVAILABILITY GROUP dr_ag SET (ROLE=SECONDARY)")
     sql(b, f"ALTER DATABASE [{pipe.name}] SET HADR RESUME")
-    sql(b, "EXEC sys.sp_cdc_add_job @job_type=N'capture', @start_job=1, @pollinginterval=1", pipe.name)
+    # The former primary can remain suspended after a manual promotion.
+    # Resume the local secondary and require hardened log progress on both
+    # replicas before generating the next transaction for CDC.
+    sql(a, f"ALTER DATABASE [{pipe.name}] SET HADR RESUME")
+    def synchronized():
+        return sql(b, "SELECT COUNT(*) FROM sys.dm_hadr_database_replica_states "
+                   "WHERE synchronization_state_desc='SYNCHRONIZED' AND is_suspended=0") == "2"
+    try:
+        ui.wait_for(synchronized, "Former primary did not rejoin", timeout=35)
+    except TimeoutError:
+        for host in (a, b):
+            print(sql(host, "SELECT is_local, is_suspended, suspend_reason_desc, "
+                      "synchronization_state_desc, last_hardened_lsn FROM sys.dm_hadr_database_replica_states"))
+        raise
+    sql(b, "ALTER AVAILABILITY GROUP dr_ag SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=1)")
+    sql(b, "EXEC sys.sp_cdc_add_job @job_type=N'capture', @start_job=1, @continuous=1, @pollinginterval=1", pipe.name)
     pipe.sql_container = b
     listener.move(b)
     print("Promoted SQL Server secondary and started its CDC job")
@@ -256,7 +271,9 @@ def main():
                 SELECT DB_NAME(), DATABASEPROPERTYEX(DB_NAME(),'Updateability'), sys.fn_cdc_get_max_lsn();
                 SELECT COUNT(*) AS committed FROM dbo.Items WHERE Label=N'after-promotion';
                 SELECT COUNT(*) AS captured FROM cdc.dbo_Items_CT WHERE Label=N'after-promotion';
-                SELECT TOP 3 scan_phase, error_count, last_commit_time FROM sys.dm_cdc_log_scan_sessions;
+                SELECT is_local, is_suspended, synchronization_state_desc, last_hardened_lsn
+                FROM sys.dm_hadr_database_replica_states;
+                SELECT TOP 3 scan_phase, error_count, last_commit_time, last_commit_cdc_time FROM sys.dm_cdc_log_scan_sessions;
                 SELECT TOP 3 error_number, error_message FROM sys.dm_cdc_errors ORDER BY entry_time DESC;
                 SELECT TOP 3 message FROM msdb.dbo.sysjobhistory ORDER BY instance_id DESC;
                 """, pipe.name))
