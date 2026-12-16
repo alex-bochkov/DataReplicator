@@ -24,6 +24,7 @@ public sealed record AlertPolicy
     public Threshold Backlog { get; init; } = new(300, 900);
     public Threshold Retention { get; init; } = new(7200, 1800);
     public Threshold Capacity { get; init; } = new(80, 95);
+    public Threshold TimeToCapacity { get; init; } = new(14400, 3600);
     public int SustainSeconds { get; init; } = 15;
     public int RecoverySeconds { get; init; } = 30;
     public int ReminderMinutes { get; init; } = 60;
@@ -34,10 +35,11 @@ public sealed record AlertPolicy
             t is { Warning: >= 1 } && t.Warning < t.Critical && t.Critical <= max;
         if (SustainSeconds is < 0 or > 3600 || RecoverySeconds is < 1 or > 3600 || ReminderMinutes is < 0 or > 10080
             || !Valid(Capacity, 100) || !Valid(Retries, 1000)
+            || TimeToCapacity is null || !Valid(new(TimeToCapacity.Critical, TimeToCapacity.Warning))
             || Retention is null || !Valid(new(Retention.Critical, Retention.Warning))
             || new[] { Application, Scheduler, Worker, NoProgress, LongOperation, Failure, Pause, CdcScan, CaptureLag,
                 TargetLag, EndToEndLag, Backlog }.Any(t => !Valid(t)))
-            throw new ReplicationException("Check threshold ranges. Critical must exceed warning except for the CDC retention margin, where lower values are more urgent.");
+            throw new ReplicationException("Check threshold ranges. Critical must exceed warning except for CDC retention margin and time to capacity, where lower values are more urgent.");
     }
 }
 

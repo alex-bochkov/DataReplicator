@@ -30,6 +30,14 @@ else
                             @if (row.Pipeline.Distributor is not null && row.Status.BacklogBytes is not null)
                             {
                                 <small>@Display.Size(row.Status.BacklogBytes) retained</small>
+                                @if (row.Status.Forecast is { Blocked: true })
+                                {
+                                    <small>Waiting for space</small>
+                                }
+                                else if (row.Status.Forecast?.UntilFull is { } eta)
+                                {
+                                    <small>Full in ~@Display.Duration(eta)</small>
+                                }
                             }
                         </td>
                         <td>@row.Pipeline.Target</td>
