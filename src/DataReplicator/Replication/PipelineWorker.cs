@@ -617,6 +617,16 @@ public sealed partial class PipelineWorker(
         TimeSpan.FromSeconds(Math.Min(Math.Max(30, pollSeconds),
             pollSeconds * (1 << Math.Clamp(failures - 2, 0, 5))));
 
+    internal static TimeSpan ApplyDelay(int pollSeconds, PipelineView view)
+    {
+        var retries = view.ApplyRetries;
+        // Probe for a recovering target when there is a known backlog. A
+        // prolonged failure returns to the normal sustained-outage ceiling.
+        if (view.Backlog > 0 && retries is >= 3 and <= 8 && !view.ApplyIntegrityFailure && !view.ApplyDistributorOffline)
+            retries = 3;
+        return RetryDelay(pollSeconds, retries);
+    }
+
     private async Task WorkAsync(PipelineDefinition pipeline, CancellationToken token)
     {
         var run = RunFor(pipeline);
@@ -650,7 +660,7 @@ public sealed partial class PipelineWorker(
                 if (!backlog)
                 {
                     using var delay = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    var wait = PollDelay(run.View.ApplyRetries);
+                    var wait = ApplyDelay(options.Value.PollSeconds, run.View);
                     run.BeatApply(wait);
                     delay.CancelAfter(wait);
                     try

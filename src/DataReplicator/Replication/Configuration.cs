@@ -317,12 +317,22 @@ public sealed class DatabaseConnections(IOptions<ReplicationOptions> options) : 
     internal NpgsqlDataSource Target(string name) => Pool(EndpointKind.Target, name);
     internal NpgsqlDataSource Distributor(string name) => Pool(EndpointKind.Distributor, name);
 
+    internal static string PoolConnection(EndpointKind kind, string configured, int seconds)
+    {
+        var builder = Postgres(configured, seconds);
+        // Reuse the parameterized schema and DML plans on a session. Leave
+        // distributor, control, unpooled and explicit operator settings alone.
+        if (kind == EndpointKind.Target && builder.Pooling && !builder.ShouldSerialize("Max Auto Prepare"))
+            builder.MaxAutoPrepare = 32;
+        return builder.ConnectionString;
+    }
+
     private NpgsqlDataSource Pool(EndpointKind kind, string name)
     {
         lock (pools)
         {
             var settings = options.Value;
-            var connection = Postgres(settings.Connection(kind, name), settings.CommandTimeoutSeconds).ConnectionString;
+            var connection = PoolConnection(kind, settings.Connection(kind, name), settings.CommandTimeoutSeconds);
             var key = (kind, name);
             if (pools.TryGetValue(key, out var current) && current.Connection == connection) return current.Pool;
             var pool = NpgsqlDataSource.Create(connection);
