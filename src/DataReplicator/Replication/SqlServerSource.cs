@@ -206,6 +206,18 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
     public static string Signature(SourceSchema schema, PipelineDefinition pipeline, bool legacy = false)
     {
         var selected = pipeline.Tables.Select(mapping => mapping.CaptureInstance).ToHashSet(StringComparer.Ordinal);
+        // SQL Server CDC may convert char/varchar through the database code
+        // page before writing the change table. A corrupt key or value cannot
+        // be recovered by decoding the resulting bytes differently.
+        foreach (var mapping in pipeline.Tables)
+        {
+            var table = schema.Tables.FirstOrDefault(t => t.CaptureInstance == mapping.CaptureInstance);
+            var unsafeColumn = table?.Columns.FirstOrDefault(c => c.IncompatibleCodePage
+                && mapping.Columns.Any(m => m.Source == c.Name));
+            if (unsafeColumn is not null)
+                throw new DataIntegrityException($"CDC cannot guarantee the text in {mapping.CaptureInstance}.{unsafeColumn.Name}. "
+                    + "The char or varchar code page differs from the database. Verify the source and capture collations before replication.");
+        }
         if (legacy) selected.Add(LegacyMarkerCapture);
         return BoundPipeline.Fingerprint(new
         {
@@ -253,7 +265,12 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
 
                 SELECT ct.object_id, cc.column_name, st.name, col.max_length, col.precision, col.scale,
                     col.is_computed, col.is_nullable, CONVERT(int, COALESCE(pkc.key_ordinal, 0)),
-                    cc.column_ordinal, col.collation_name, cdt.name, cdcol.max_length, cdcol.precision, cdcol.scale
+                    cc.column_ordinal, col.collation_name, cdt.name, cdcol.max_length, cdcol.precision, cdcol.scale,
+                    CONVERT(bit, CASE WHEN st.name IN (N'varchar',N'char') AND (
+                        COLLATIONPROPERTY(col.collation_name, 'CodePage') <>
+                            COLLATIONPROPERTY(CONVERT(sysname,DATABASEPROPERTYEX(DB_NAME(),'Collation')), 'CodePage')
+                        OR COLLATIONPROPERTY(col.collation_name, 'CodePage') <> COLLATIONPROPERTY(cdcol.collation_name, 'CodePage')
+                    ) THEN 1 ELSE 0 END)
                 FROM cdc.change_tables AS ct
                 JOIN cdc.captured_columns AS cc ON cc.object_id = ct.object_id
                 JOIN sys.columns AS col ON col.object_id = ct.source_object_id
@@ -304,7 +321,8 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
                 reader.GetInt16(3), reader.GetByte(4), reader.GetByte(5), reader.GetBoolean(6), reader.GetBoolean(7),
                 reader.GetInt32(8), reader.GetInt32(9), reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.IsDBNull(11) ? null : reader.GetString(11), reader.IsDBNull(12) ? null : reader.GetInt16(12),
-                reader.IsDBNull(13) ? null : reader.GetByte(13), reader.IsDBNull(14) ? null : reader.GetByte(14)));
+                reader.IsDBNull(13) ? null : reader.GetByte(13), reader.IsDBNull(14) ? null : reader.GetByte(14))
+                { IncompatibleCodePage = reader.GetBoolean(15) });
         }
 
         return new SourceSchema(databaseId, recoveryFork, snapshot, tables

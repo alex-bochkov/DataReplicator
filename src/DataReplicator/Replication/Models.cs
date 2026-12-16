@@ -86,7 +86,11 @@ internal readonly record struct Lsn : IComparable<Lsn>
 public sealed record SourceColumn(
     string Name, string Type, short Length, byte Precision, byte Scale,
     bool Computed, bool Nullable, int KeyOrder, int Ordinal, string? Collation,
-    string? ChangeType, short? ChangeLength, byte? ChangePrecision, byte? ChangeScale);
+    string? ChangeType, short? ChangeLength, byte? ChangePrecision, byte? ChangeScale)
+{
+    // A live capability check, excluded from the stored schema fingerprint.
+    internal bool IncompatibleCodePage { get; init; }
+}
 
 public sealed record SourceTable(
     string CaptureInstance, string Schema, string Name, int SourceId, int ChangeId,

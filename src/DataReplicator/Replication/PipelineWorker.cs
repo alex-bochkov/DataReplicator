@@ -46,6 +46,7 @@ public sealed record PipelineView(
     string? CaptureOwner = null, string? ApplyOwner = null, long? BacklogBytes = null,
     TimeSpan? RetentionMargin = null, TimeSpan? DistributionLag = null, long? CapacityBytes = null)
 {
+    public ReconciliationStatus? Reconciliation { get; init; }
     public CdcHealth? Cdc { get; init; }
     public CapacityForecast? Forecast { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -212,6 +213,9 @@ internal sealed class PipelineRun(PipelineDefinition definition, TimeProvider? c
         }, state.Checkpoint));
     }
 
+    public void SetReconciliation(ReconciliationStatus status) =>
+        Update(current => current with { Reconciliation = status });
+
     public void SetApplyOwner(string owner) => Update(current => current with { ApplyOwner = owner });
     public void SetCaptureFailure(Exception error) => Update(current => current with
     {
@@ -362,7 +366,7 @@ internal sealed class PipelineRun(PipelineDefinition definition, TimeProvider? c
         later is { } end && earlier is { } start ? TimeSpan.FromSeconds(Math.Max(0, (end - start).TotalSeconds)) : null;
 }
 
-public sealed class PipelineWorker(
+public sealed partial class PipelineWorker(
     PipelineCatalog catalog, ReplicationEngine engine, IOptions<ReplicationOptions> options, ILogger<PipelineWorker> logger,
     ControlPlane? control = null, CdcHealthMonitor? cdc = null)
     : BackgroundService
@@ -538,6 +542,12 @@ public sealed class PipelineWorker(
                     {
                         active ??= CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                         // Guid.Empty is reserved and cannot be a pipeline or stream ID.
+                        if (!workers.TryGetValue((Guid.Empty, false), out var checks) || checks.IsCompleted)
+                        {
+                            if (checks?.Exception is { } failure)
+                                logger.LogWarning("Restarting reconciliation scheduler ({Type}).", failure.GetBaseException().GetType().Name);
+                            workers[(Guid.Empty, false)] = ReconciliationLoopAsync(active.Token);
+                        }
                         if (cdc is not null && (!workers.TryGetValue((Guid.Empty, true), out var probes) || probes.IsCompleted))
                         {
                             if (probes?.Exception is { } failure)

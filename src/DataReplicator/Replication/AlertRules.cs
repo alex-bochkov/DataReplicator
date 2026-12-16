@@ -120,6 +120,15 @@ internal static class AlertRules
             else Add("CDC retention margin", null, "");
         }
 
+        if (view.Reconciliation is { } check)
+        {
+            if (check.OpenTables is { } open)
+                Add("Reconciliation mismatch", open > 0 ? "Critical" : null,
+                    $"Incremental checks found differences on {open} table(s). Review Reconciliation and run full validation.", true);
+            Add("Reconciliation incomplete", check.Error is not null ? "Warning" : null,
+                "The last incremental check could not complete. Check CDC progress, permissions and target connectivity.");
+        }
+
         var busy = view.Phase is PipelinePhase.Loading or PipelinePhase.Validating
             or PipelinePhase.CatchingUp or PipelinePhase.Publishing;
         var streaming = view.Phase == PipelinePhase.Streaming && !view.Paused;

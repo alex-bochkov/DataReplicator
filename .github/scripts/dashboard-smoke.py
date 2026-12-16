@@ -189,6 +189,34 @@ class PipelineProbe:
         check("plan or worker state changed" in result and idle(), "Stale recovery approval accepted")
         print("Verified admin recovery preflight, signed confirmation, resume and stale approval rejection")
 
+    def verify_reconciliation(self, node):
+        route = self.pipeline_url.replace("/Pipeline/", "/Reconciliation/")
+        check(route in node.request("/Reconciliation"), "No link to pipeline comparison history")
+        check("Scheduled checks are off" in node.request(route), "Incremental checks must be opt-in")
+        settings = dict(PollSeconds=1, CommandTimeoutSeconds=60, MarkerTimeoutSeconds=90, WindowTransactions=20,
+                        WindowRows=5000, WindowMiB=25, RetentionHours=8, DistributorLimitMiB=1000,
+                        ReconciliationMinutes=1, ReconciliationRows=100)
+        check("Replication settings saved" in node.post("/Settings", settings), "Cannot enable checks")
+        last_write = 0
+
+        def compared():
+            nonlocal last_write
+            page = node.request(route)
+            if "Completed reconciliation pages" in page:
+                check("Review differences on" not in page and "public.items" in page,
+                      "Unexpected result from scheduled comparison")
+                return True
+            if time.monotonic() - last_write >= 2:
+                self.sql("SET NOCOUNT ON; INSERT INTO dbo.Workload DEFAULT VALUES;")
+                last_write = time.monotonic()
+            return False
+
+        wait_for(compared, "No completed scheduled comparison", timeout=120)
+        settings["ReconciliationMinutes"] = 0
+        check("Replication settings saved" in node.post("/Settings", settings), "Cannot disable checks")
+        check("Completed reconciliation pages" in node.request(route), "Lost history when disabling schedule")
+        print("Verified automatic incremental comparison, persistent history and schedule controls")
+
     def verify_schema_review(self, node):
         check("No blocked schema changes" in node.request(self.review_url), "Unexpected initial schema history")
         # An external schema deployment is simulated by the test fixture administrator.
@@ -496,6 +524,8 @@ def verify_access(first, admin, operator, connection, pipeline):
     if pipeline:
         first.request(pipeline.review_url, status=403)
         first.request(pipeline.recovery_url, status=403)
+        route = pipeline.pipeline_url.replace("/Pipeline/", "/Reconciliation/")
+        check("Completed reconciliation pages" in first.request(route), "Operator cannot review comparison history")
     check("Replication alerts" in first.request("/Alerts"), "Operator cannot access incidents")
     for page in ("/Connections", "/Settings", "/Cluster", "/Setup", "/Notifications", "/AlertPolicies"):
         first.request(page, status=403)
@@ -534,6 +564,7 @@ def main():
         if pipeline:
             pipeline.start(first)
             pipeline.verify_recovery(first)
+            pipeline.verify_reconciliation(first)
         second = start_node()
         second.configure(connection, admin)
         verify_failover(first, second, pipeline)
