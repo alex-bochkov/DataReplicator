@@ -143,9 +143,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         await command.ExecuteNonQueryAsync(token);
     }
 
-    public async Task<TargetTable> InspectAsync(TableMapping mapping, NpgsqlTransaction? transaction, CancellationToken token)
-    {
-        await using var command = Command("""
+    private const string InspectTable = """
             SELECT relation.oid, CASE
                     WHEN relation.relpersistence = 'p' AND NOT relation.relispartition
                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits
@@ -179,10 +177,19 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
             WHERE schema_def.nspname = @schema AND relation.relname = @table
                 AND attr.attnum > 0 AND NOT attr.attisdropped
             ORDER BY attr.attnum
-            """, transaction);
+            """;
+
+    public async Task<TargetTable> InspectAsync(TableMapping mapping, NpgsqlTransaction? transaction, CancellationToken token)
+    {
+        await using var command = Command(InspectTable, transaction);
         command.Parameters.AddWithValue("schema", mapping.TargetSchema);
         command.Parameters.AddWithValue("table", mapping.TargetTable);
         await using var reader = await command.ExecuteReaderAsync(token);
+        return await ReadShapeAsync(reader, mapping, token);
+    }
+
+    private static async Task<TargetTable> ReadShapeAsync(NpgsqlDataReader reader, TableMapping mapping, CancellationToken token)
+    {
         if (!await reader.ReadAsync(token))
         {
             throw new ReplicationException($"Create the PostgreSQL destination table {mapping.TargetName} before setup.");
@@ -224,16 +231,18 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         return constraints.ToArray();
     }
 
+    private const string WriteSettings = """
+                SET LOCAL synchronous_commit = on;
+                SET LOCAL lock_timeout = '5s';
+                SET CONSTRAINTS ALL DEFERRED;
+                """;
+
     public async Task<NpgsqlTransaction> BeginWriteAsync(CancellationToken token)
     {
         var transaction = await connection.BeginTransactionAsync(token);
         try
         {
-            await using var command = Command("""
-                SET LOCAL synchronous_commit = on;
-                SET LOCAL lock_timeout = '5s';
-                SET CONSTRAINTS ALL DEFERRED;
-                """, transaction);
+            await using var command = Command(WriteSettings, transaction);
             await command.ExecuteNonQueryAsync(token);
             return transaction;
         }
@@ -401,27 +410,37 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
             throw new DataIntegrityException("A CDC checkpoint advance must match the next processed commit boundary.");
         }
 
-        await using var transaction = await BeginWriteAsync(token);
-        var state = await ReadStateAsync(transaction, forUpdate: true, token);
-        RequireCheckpoint(state, expected, signature);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        await RequireCheckpointAsync(transaction, expected, signature, token);
 
         if (changes is not null)
         {
             // Take relation locks before checking the committed target identities used by these commands.
             var affected = changes.Changes.Select(change => change.TableIndex).Distinct().Order().ToArray();
             var names = string.Join(", ", affected.Select(index => pipeline.Tables[index].LiveSql));
-            await using (var lockTables = Command($"LOCK TABLE {names} IN ROW EXCLUSIVE MODE", transaction))
-            {
-                await lockTables.ExecuteNonQueryAsync(token);
-            }
-
+            await using var inspection = new NpgsqlBatch(connection, transaction);
+            inspection.BatchCommands.Add(new NpgsqlBatchCommand($"LOCK TABLE {names} IN ROW EXCLUSIVE MODE"));
             foreach (var index in affected)
             {
-                var table = pipeline.Tables[index];
-                var current = await InspectAsync(table.Mapping, transaction, token);
-                if (BoundPipeline.Fingerprint(current) != BoundPipeline.Fingerprint(table.Target))
+                var mapping = pipeline.Tables[index].Mapping;
+                var inspect = new NpgsqlBatchCommand(InspectTable);
+                inspect.Parameters.AddWithValue("schema", mapping.TargetSchema);
+                inspect.Parameters.AddWithValue("table", mapping.TargetTable);
+                inspection.BatchCommands.Add(inspect);
+            }
+
+            await using (var shapes = await inspection.ExecuteReaderAsync(token))
+            {
+                for (var i = 0; i < affected.Length; i++)
                 {
-                    throw new ReinitializationRequiredException($"The destination schema for {table.Mapping.TargetName} changed.");
+                    var table = pipeline.Tables[affected[i]];
+                    if (i != 0 && !await shapes.NextResultAsync(token))
+                        throw new DataIntegrityException("Incomplete target metadata during replay.");
+                    var current = await ReadShapeAsync(shapes, table.Mapping, token);
+                    if (BoundPipeline.Fingerprint(current) != BoundPipeline.Fingerprint(table.Target))
+                    {
+                        throw new ReinitializationRequiredException($"The destination schema for {table.Mapping.TargetName} changed.");
+                    }
                 }
             }
 
@@ -582,12 +601,22 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         await command.ExecuteNonQueryAsync(token);
     }
 
-    private static void RequireCheckpoint(PipelineState actual, Position expected, string signature)
+    // Lock and compare the prior position in the same round trip as the
+    // transaction settings. Do not transfer/deserialize validation history
+    // for every replayed commit.
+    private async Task RequireCheckpointAsync(NpgsqlTransaction tx, Position expected, string signature, CancellationToken token)
     {
-        if (actual.Checkpoint != expected || actual.Signature != signature || actual.Paused || actual.ReinitializeReason is not null)
-        {
+        await using var check = StateCommand(WriteSettings + """
+            SELECT 1 FROM data_replicator.pipeline_state
+            WHERE pipeline_id=@id AND applied_lsn=@lsn AND source_commit_time IS NOT DISTINCT FROM @time
+              AND binding_signature=@signature AND NOT paused AND reinitialize_reason IS NULL
+            FOR UPDATE
+            """, tx);
+        check.Parameters.AddWithValue("lsn", expected.Lsn.ToArray());
+        check.Parameters.AddWithValue("time", NpgsqlDbType.Timestamp, (object?)expected.SourceTime ?? DBNull.Value);
+        check.Parameters.AddWithValue("signature", signature);
+        if (await check.ExecuteScalarAsync(token) is not 1)
             throw new ReplicationException("The destination checkpoint or pipeline state changed. Reloading the saved checkpoint.");
-        }
     }
 
     private static void AddValues(NpgsqlBatchCommand command, BoundColumn[] columns, object?[] values)
