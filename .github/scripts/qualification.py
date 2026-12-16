@@ -113,11 +113,22 @@ class Trial:
         """)
         self.last = end
 
-    def await_delivery(self):
+    def await_delivery(self, first=None):
+        observed = None
+
         def applied():
+            nonlocal observed
             check(self.node.proc.poll() is None, "Service exited during workload")
-            return self.target(f"SELECT EXISTS(SELECT FROM audit WHERE seq={self.last})") == "t"
+            if first is None:
+                return self.target(f"SELECT EXISTS(SELECT FROM audit WHERE seq={self.last})") == "t"
+            status = self.target(f"SELECT CASE WHEN EXISTS(SELECT FROM audit WHERE seq={self.last}) THEN 2 "
+                                 f"WHEN EXISTS(SELECT FROM audit WHERE seq={first}) THEN 1 ELSE 0 END")
+            if status in ("1", "2") and observed is None:
+                observed = time.monotonic()
+            return status == "2"
+
         wait_for(applied, f"Target did not commit ledger sequence {self.last}", self.config["timeout"])
+        return observed
 
     def baseline(self):
         started = time.monotonic()
@@ -172,9 +183,12 @@ class Trial:
         finally:
             self.db.query(f"ALTER DATABASE {self.db.target} ALLOW_CONNECTIONS true")
         start = time.monotonic()
-        self.await_delivery()
+        first_seen = self.await_delivery(first=initial+1)
         elapsed = time.monotonic() - start
+        # Both gates and total throughput still include reconnect and all polling.
         self.result["outage"] = dict(seconds=seconds, queued_transactions=queued, drain_seconds=elapsed,
+                                     first_commit_seconds=first_seen-start,
+                                     remaining_drain_seconds=elapsed-(first_seen-start),
                                      tps=queued/elapsed, catchup_x=queued/elapsed/self.result["normal"]["tps"])
 
     def crash(self):

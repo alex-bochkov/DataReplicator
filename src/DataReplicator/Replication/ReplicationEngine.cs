@@ -32,10 +32,33 @@ public sealed partial class ReplicationEngine(
         await BindAsync(pipeline, source, new PostgresTarget(connection, pipeline.Id), null, token);
     }
 
+    // A disabled database or a server changing roles may come back quickly.
+    // Authentication, missing databases and exhausted connection slots keep
+    // the ordinary backoff. Classify this only while opening the target.
+    internal static bool TargetUnavailable(Exception error) => error switch
+    {
+        PostgresException pg => pg.SqlState is "55000" or "57P01" or "57P02" or "57P03" or "08001" or "08006",
+        NpgsqlException npgsql => npgsql.IsTransient,
+        TimeoutException => true,
+        _ => false
+    };
+
     internal async Task<bool> RunAsync(
         PipelineDefinition pipeline, PipelineRun run, PipelineAction? action, CancellationToken token)
     {
-        await using var connection = await connections.Target(pipeline.Target).OpenConnectionAsync(token);
+        NpgsqlConnection opened;
+        try
+        {
+            opened = await connections.Target(pipeline.Target).OpenConnectionAsync(token);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && TargetUnavailable(error))
+        {
+            run.SetFailure(error, reinitialize: false, fromAction: action is not null, targetUnavailable: true);
+            logger.LogWarning("Pipeline {PipelineId} cannot open its target. {Description}",
+                pipeline.Id, ReplicationErrors.Describe(error));
+            return false;
+        }
+        await using var connection = opened;
         var target = new PostgresTarget(connection, pipeline.Id);
         if (!await target.TryLockAsync(token))
         {

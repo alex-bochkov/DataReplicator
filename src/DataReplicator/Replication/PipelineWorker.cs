@@ -59,6 +59,7 @@ public sealed record PipelineView(
     public bool ApplyDistributorOffline { get; init; }
     public bool CaptureIntegrityFailure { get; init; }
     public bool ApplyIntegrityFailure { get; init; }
+    internal bool TargetUnavailable { get; init; }
     public DateTime? BacklogSinceUtc { get; init; }
     // Capture head age grows on idle sources. Only add measured CDC latency.
     public TimeSpan? EndToEndLag => ApplyLag + (DistributionLag ?? TimeSpan.Zero)
@@ -198,6 +199,7 @@ internal sealed class PipelineRun(PipelineDefinition definition, TimeProvider? c
         Update(current => ObserveApply(current with
         {
             Phase = phase,
+            TargetUnavailable = false,
             Detail = detail,
             Checkpoint = state.Checkpoint?.Lsn.ToString(),
             Paused = state.Paused,
@@ -338,12 +340,13 @@ internal sealed class PipelineRun(PipelineDefinition definition, TimeProvider? c
     private static bool IsIntegrityError(Exception error) =>
         error is DataIntegrityException or TransactionApplyException { InnerException: DataIntegrityException };
 
-    public void SetFailure(Exception exception, bool reinitialize, bool fromAction)
+    public void SetFailure(Exception exception, bool reinitialize, bool fromAction, bool targetUnavailable = false)
     {
         var error = ReplicationErrors.Describe(exception);
         Update(current => current with
         {
             Phase = reinitialize ? PipelinePhase.ReinitializationRequired : PipelinePhase.Retrying,
+            TargetUnavailable = targetUnavailable,
             ApplyDistributorOffline = exception is DistributorUnavailableException,
             ApplyRetries = reinitialize ? 0 : Math.Min(1000, current.ApplyRetries + 1),
             ApplyIntegrityFailure = current.ApplyIntegrityFailure || IsIntegrityError(exception),
@@ -632,8 +635,12 @@ public sealed partial class PipelineWorker(
         var retries = view.ApplyRetries;
         // Probe for a recovering target when there is a known backlog. A
         // prolonged failure returns to the normal sustained-outage ceiling.
-        if (view.Backlog > 0 && retries is >= 3 and <= 8 && !view.ApplyIntegrityFailure && !view.ApplyDistributorOffline)
-            retries = 3;
+        if (view.Backlog > 0 && !view.ApplyIntegrityFailure && !view.ApplyDistributorOffline)
+        {
+            if (retries is >= 3 and <= 8) retries = 3;
+            else if (view.TargetUnavailable && retries is >= 9 and <= 24)
+                return TimeSpan.FromSeconds(Math.Max(pollSeconds, 5));
+        }
         return RetryDelay(pollSeconds, retries);
     }
 
