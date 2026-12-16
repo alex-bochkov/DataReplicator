@@ -89,7 +89,7 @@ public sealed partial class ReplicationEngine
         var state = await store.ReadAsync(token);
         if (state?.Snapshot is null || checkpoint.Lsn < state.Floor || state.Acknowledged > checkpoint.Lsn
             || (checkpoint.Lsn > state.Captured.Lsn && checkpoint.Lsn != state.Snapshot))
-            throw new ReinitializationRequiredException("The distributor and destination histories do not match. Check retention and restores.");
+            throw new ReinitializationRequiredException(SubscriberHistoryMismatch);
         return state;
     }
 
