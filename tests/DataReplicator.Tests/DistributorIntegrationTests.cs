@@ -204,6 +204,7 @@ public sealed partial class ReplicationIntegrationTests
             Assert.Equal(0L, await ScalarAsync(a, "SELECT count(*) FROM parent WHERE id = 2", token));
         }
 
+        await SaveSubscriberBackupAsync(a, token);
         // A target commit survives loss of its separate distributor acknowledgement.
         await ExecuteAsync(queue, $"""
             CREATE TRIGGER reject_ack BEFORE INSERT OR UPDATE ON {schema}.consumers
@@ -224,6 +225,8 @@ public sealed partial class ReplicationIntegrationTests
         Assert.True(recovered.Phase == PipelinePhase.Streaming, recovered.Error);
         Assert.Equal(await LsnAsync(a, applied), await LsnAsync(queue, acknowledged));
         Assert.Equal(1L, await ScalarAsync(a, joined, token));
+
+        await VerifyRestoredSubscriberAsync(both, a, queue, p, commit, token);
 
         // A paused B still pins the transaction. A conflict in the second table rolls back the first table too.
         Assert.Equal(PipelinePhase.Paused, (await ApplyAsync(q)).Phase);
@@ -265,6 +268,7 @@ public sealed partial class ReplicationIntegrationTests
             UPDATE {schema}.transactions SET payload_sha256 = decode(repeat('00', 32), 'hex') WHERE {damaged}
             """, token);
         var failed = await ApplyAsync(p);
+        await VerifyDamagedReplayBlockedAsync(both, p, token);
         Assert.True(failed.Phase is PipelinePhase.Retrying or PipelinePhase.ReinitializationRequired);
         Assert.True(await LsnAsync(a, applied) < corrupt);
         Assert.Equal(0L, await ScalarAsync(a, "SELECT count(*) FROM parent WHERE id IN (3, 4)", token));

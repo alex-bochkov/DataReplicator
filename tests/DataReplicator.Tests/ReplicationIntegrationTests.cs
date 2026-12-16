@@ -173,6 +173,11 @@ public sealed partial class ReplicationIntegrationTests
                 await engine.RunAsync(definition, restarted, null, token);
                 Assert.Equal(PipelinePhase.ReinitializationRequired, restarted.View.Phase);
                 Assert.Contains("retention", restarted.View.Detail);
+                var recovery = await engine.ReviewRecoveryAsync(definition, token);
+                Assert.Equal(RecoveryStep.Pause, recovery.Step);
+                Assert.NotEmpty(recovery.Source.Gaps);
+                await engine.RunAsync(definition, restarted, PipelineAction.Pause, token);
+                Assert.Equal(RecoveryStep.Replace, (await engine.ReviewRecoveryAsync(definition, token)).Step);
                 Assert.Equal(0L, await ScalarAsync(destination, "SELECT count(*) FROM parent WHERE id IN (5,6)", token));
 
                 await engine.RunAsync(definition, restarted, PipelineAction.Initialize, token);

@@ -3,7 +3,7 @@ using Microsoft.Data.SqlClient;
 
 namespace DataReplicator.Replication;
 
-internal sealed class SqlServerSource(DatabaseConnections connections, string endpoint, ReplicationOptions settings)
+internal sealed partial class SqlServerSource(DatabaseConnections connections, string endpoint, ReplicationOptions settings)
 {
     // Reserved solely for recognizing signatures from pre-upgrade catalogs.
     internal const string LegacyMarkerCapture = "dbo_DataReplicatorMarker";
@@ -299,7 +299,8 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
     }
 
     private async Task<(Dictionary<string, Lsn>, DateTime?)> RetentionAsync(
-        SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline, Position after, CancellationToken token)
+        SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline, Position after, CancellationToken token,
+        ICollection<string>? reviewGaps = null)
     {
         await using var command = Command(connection, transaction, """
             SELECT ct.capture_instance, sys.fn_cdc_get_min_lsn(ct.capture_instance),
@@ -329,8 +330,9 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
 
             if (new Lsn(reader.GetFieldValue<byte[]>(2)) < minimum)
             {
-                throw new ReinitializationRequiredException(
-                    $"CDC retention advanced past the checkpoint for {capture}. Oldest retained LSN is {minimum}.");
+                var reason = $"CDC retention advanced past the checkpoint for {capture}. Oldest retained LSN is {minimum}.";
+                if (reviewGaps is null) throw new ReinitializationRequiredException(reason);
+                reviewGaps.Add(reason);
             }
 
             if (reader.IsDBNull(3)) hasAllTimes = false;
