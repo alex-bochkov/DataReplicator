@@ -12,6 +12,8 @@ public sealed class SettingsModel(ControlPlane control, IOptions<ReplicationOpti
 {
     public bool Managed => control.IsManaged;
     [TempData] public string? Message { get; set; }
+    [BindProperty, Range(0, 1440)] public int ReconciliationMinutes { get; set; }
+    [BindProperty, Range(1, 100000)] public int ReconciliationRows { get; set; } = 500;
     [BindProperty, Range(1, 300)] public int PollSeconds { get; set; }
     [BindProperty, Range(5, 3600)] public int CommandTimeoutSeconds { get; set; }
     [BindProperty, Range(5, 3600)] public int MarkerTimeoutSeconds { get; set; }
@@ -24,6 +26,8 @@ public sealed class SettingsModel(ControlPlane control, IOptions<ReplicationOpti
     public void OnGet()
     {
         var active = options.Value;
+        ReconciliationMinutes = active.ReconciliationMinutes;
+        ReconciliationRows = active.ReconciliationRows;
         PollSeconds = active.PollSeconds;
         CommandTimeoutSeconds = active.CommandTimeoutSeconds;
         MarkerTimeoutSeconds = active.MarkerTimeoutSeconds;
@@ -42,6 +46,8 @@ public sealed class SettingsModel(ControlPlane control, IOptions<ReplicationOpti
         {
             await control.SaveSettingsAsync(new ReplicationOptions
             {
+                ReconciliationMinutes = ReconciliationMinutes,
+                ReconciliationRows = ReconciliationRows,
                 PollSeconds = PollSeconds,
                 CommandTimeoutSeconds = CommandTimeoutSeconds,
                 MarkerTimeoutSeconds = MarkerTimeoutSeconds,

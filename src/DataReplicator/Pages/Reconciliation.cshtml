@@ -1,0 +1,97 @@
+@page "{id:guid?}"
+@model ReconciliationModel
+@{
+    ViewData["Title"] = "Reconciliation";
+}
+<div class="page-heading">
+    <div>
+        <h1>Incremental reconciliation</h1>
+        <p class="muted">Compare mapped values at the same CDC checkpoint while replication continues.</p>
+    </div>
+    @if (User.IsInRole("Admin"))
+    {
+        <a class="button" asp-page="/Settings">Configure schedule</a>
+    }
+</div>
+@if (Model.Interval == 0)
+{
+    <p class="notice">Scheduled checks are off. Select a pipeline to review saved history.</p>
+}
+else
+{
+    <p class="notice">Every @Model.Interval min, each eligible pipeline checks one table, reading up to @Model.Rows keys per side. Each page has its own checkpoint. Paused and lagging pipelines wait.</p>
+    <p class="muted inset">At this setting, a pipeline with one 100-million-row table needs at least @((Math.Ceiling(100_000_000d / Model.Rows) * Model.Interval / 1440).ToString("N1")) days per pass. Multiply by the number of mappings and allow for check duration and lag.</p>
+}
+<div class="table-panel">
+    <table aria-label="Reconciliation status">
+        <thead><tr><th>Pipeline history</th><th>Replication</th><th>Last attempt (UTC)</th><th>Last table</th><th>Open differences</th></tr></thead>
+        <tbody>
+        @foreach (var (pipeline, view) in Model.Pipelines)
+        {
+            var check = view.Reconciliation;
+            <tr>
+                <th scope="row"><a asp-page="/Reconciliation" asp-route-id="@pipeline.Id">@pipeline.Name</a></th>
+                <td>@Display.Phase(view.Phase)</td>
+                <td>
+                    @(check?.CheckedUtc.ToString("u") ?? "No recent check")
+                    @if (check?.Error is { } message)
+                    {
+                        <small class="failing">Incomplete. @message</small>
+                    }
+                </td>
+                <td>@Display.Value(check?.LastTable)</td>
+                <td>
+                    @if (check?.OpenTables is int count)
+                    {
+                        <span class="status @(count > 0 ? "failing" : "neutral")">@count affected table(s)</span>
+                    }
+                    else
+                    {
+                        <span class="muted">Unknown</span>
+                    }
+                </td>
+            </tr>
+        }
+        </tbody>
+    </table>
+</div>
+@if (Model.Selected is { } selected)
+{
+    <h2>@selected.Name</h2>
+    <p class="muted inset">Latest 100 completed pages. A pass finishes when both primary key scans reach the end. Keys can appear on more than one page. <a asp-page="/Pipeline" asp-route-id="@selected.Id">Open pipeline for full validation</a>.</p>
+    @if (Model.Error is { } error)
+    {
+        <p class="notice error" role="alert">Could not load history. @error</p>
+    }
+    else if (Model.History.Length == 0)
+    {
+        <p class="panel muted">No completed checks recorded.</p>
+    }
+    else
+    {
+        @if (Model.Open.Length > 0)
+        {
+            <p class="notice error" role="alert">Review differences on @string.Join(", ", Model.Open). Check for direct writes and run full validation before planning a repair. Each table needs a clean pass to clear.</p>
+        }
+        <div class="table-panel">
+            <table aria-label="Completed reconciliation pages">
+                <thead><tr><th>Checked (UTC)</th><th>Table</th><th>Pass</th><th>Keys</th><th>Missing</th><th>Extra</th><th>Changed</th><th>Checkpoint</th></tr></thead>
+                <tbody>
+                @foreach (var pageResult in Model.History)
+                {
+                    <tr>
+                        <th scope="row">@pageResult.CheckedUtc.ToString("u")</th>
+                        <td>@pageResult.Table</td>
+                        <td>@pageResult.Pass @(pageResult.Complete ? "(end)" : "")</td>
+                        <td>@pageResult.Keys</td>
+                        <td class="@(pageResult.Missing > 0 ? "failing" : "")">@pageResult.Missing</td>
+                        <td class="@(pageResult.Extra > 0 ? "failing" : "")">@pageResult.Extra</td>
+                        <td class="@(pageResult.Changed > 0 ? "failing" : "")">@pageResult.Changed</td>
+                        <td><code>@pageResult.Checkpoint</code></td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    }
+}
