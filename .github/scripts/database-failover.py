@@ -213,7 +213,9 @@ def switch_ag(a, b, listener, pipe):
     promoted = sql(b, identity).split()
     ui.check(initial[0] == promoted[0] and initial[2:] == promoted[2:], "AG identity or recovery history changed")
     print("Matched AG identity, database family and recovery fork after promotion")
-    sql(b, "EXEC sys.sp_cdc_add_job @job_type=N'capture', @pollinginterval=1", pipe.name)
+    sql(a, "ALTER AVAILABILITY GROUP dr_ag SET (ROLE=SECONDARY)")
+    sql(b, f"ALTER DATABASE [{pipe.name}] SET HADR RESUME")
+    sql(b, "EXEC sys.sp_cdc_add_job @job_type=N'capture', @start_job=1, @pollinginterval=1", pipe.name)
     pipe.sql_container = b
     listener.move(b)
     print("Promoted SQL Server secondary and started its CDC job")
@@ -246,7 +248,19 @@ def main():
         pipe.start(app)
         start = switch_ag(a, b, source, pipe) if ag else lab.switch_pg(target, pipe)
         pipe.update("after-promotion")
-        pipe.verify_ledger("after-promotion")
+        try:
+            pipe.verify_ledger("after-promotion")
+        except TimeoutError:
+            print("Worker state:", lab.query("SELECT status FROM data_replicator_control.runtime", catalog))
+            print("Source diagnostics:", sql(pipe.sql_container, """
+                SELECT DB_NAME(), DATABASEPROPERTYEX(DB_NAME(),'Updateability'), sys.fn_cdc_get_max_lsn();
+                SELECT COUNT(*) AS committed FROM dbo.Items WHERE Label=N'after-promotion';
+                SELECT COUNT(*) AS captured FROM cdc.dbo_Items_CT WHERE Label=N'after-promotion';
+                SELECT TOP 3 scan_phase, error_count, last_commit_time FROM sys.dm_cdc_log_scan_sessions;
+                SELECT TOP 3 error_number, error_message FROM sys.dm_cdc_errors ORDER BY entry_time DESC;
+                SELECT TOP 3 message FROM msdb.dbo.sysjobhistory ORDER BY instance_id DESC;
+                """, pipe.name))
+            raise
         elapsed = time.monotonic() - start
         ui.wait_for(lambda: lab.query("SELECT encode(applied_lsn,'hex') FROM data_replicator.pipeline_state",
                                      pipe.target) == lab.query("SELECT encode(applied_lsn,'hex') FROM "
