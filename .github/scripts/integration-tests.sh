@@ -61,3 +61,5 @@ print(f"Verified {len(tests)} integration test(s).")
 PY
 
 python3 .github/scripts/dashboard-smoke.py --postgres-container "$pg" --port "${pg_address##*:}" --sql-container "$sql"
+
+python3 .github/scripts/qualification.py --postgres-container "$pg" --port "${pg_address##*:}" --sql-container "$sql"
