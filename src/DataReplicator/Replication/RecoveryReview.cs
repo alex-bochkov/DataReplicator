@@ -15,7 +15,8 @@ internal sealed record RecoveryReview(PipelineDefinition Definition, PipelineSta
     // SQL Server can advance while paused. Normal validation can also follow a moving target.
     public string Fingerprint(long revision) => BoundPipeline.Fingerprint(new
     {
-        revision, Definition, Step, Target.Signature, Target.Paused, Target.ReinitializeReason,
+        revision, Definition, Step, Reason, Source.Gaps, Target.Signature, Target.Paused, Target.ReinitializeReason,
+        Floor = RequiresName ? Stream?.Floor.ToString() : null,
         Checkpoint = Step == RecoveryStep.Validate ? null : Target.Checkpoint?.Lsn.ToString(),
         Snapshot = Stream?.Snapshot?.ToString(),
         Ack = Step == RecoveryStep.Validate ? null : Stream?.Acknowledged?.ToString(),

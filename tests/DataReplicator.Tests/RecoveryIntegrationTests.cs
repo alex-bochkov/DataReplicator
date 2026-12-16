@@ -98,6 +98,50 @@ public sealed partial class ReplicationIntegrationTests
     {
         using var connections = new DatabaseConnections(options);
         var engine = new ReplicationEngine(connections, options, NullLogger<ReplicationEngine>.Instance);
-        await Assert.ThrowsAnyAsync<Exception>(() => engine.ReviewRecoveryAsync(pipeline, token));
+        var failure = await Assert.ThrowsAsync<TransactionApplyException>(() => engine.ReviewRecoveryAsync(pipeline, token));
+        Assert.IsType<DataIntegrityException>(failure.InnerException);
     }
+}
+
+public sealed class RecoveryQueueIntegrationTests
+{
+    public static bool Configured => RuntimeIntegrationTests.Configured;
+
+    [Fact(Skip = "Requires disposable PostgreSQL", SkipUnless = nameof(Configured))]
+    public Task VerifySparseBoundariesAndDetectMissingInteriorAndTailCommits() =>
+        RuntimeIntegrationTests.WithDatabase(async (db, _, token) =>
+        {
+            var p = new PipelineDefinition(Guid.NewGuid(), "test", "source", "target", [], "queue");
+            var store = new PostgresDistributor(db, p);
+            var schema = new SourceSchema(Guid.NewGuid(), Guid.NewGuid(), true, []);
+            static Position At(byte value) => new(new Lsn(new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, value }), null);
+            await store.RegisterAsync(schema, "source", At(1), token);
+            await store.AcknowledgeAsync(At(1), token);
+            var window = new CdcWindow(At(9), DateTime.Now, At(9),
+                [new(At(3), []), new(At(5), []), new(At(7), [])], new Dictionary<string, Lsn>(), []);
+            await using (var tx = await db.BeginTransactionAsync(token))
+            {
+                Assert.True(await store.LockAsync(false, token));
+                await store.PublishAsync((await store.ReadAsync(token))!, window, 1024, token);
+                await tx.CommitAsync(token);
+            }
+            var state = (await store.ReadAsync(token))!;
+            Task<bool> Verify(byte checkpoint) => ReplicationEngine.CheckReplayPathAsync(db, p, state, At(checkpoint).Lsn, token);
+            Assert.True(await Verify(1));
+            Assert.True(await Verify(3));
+            Assert.True(await Verify(9));
+            Assert.False(await Verify(4));
+            await store.RecordMarkerAsync("validation", new(At(2), At(4), DateTimeOffset.UtcNow), token);
+            Assert.True(await Verify(4));
+            foreach (var index in new[] { 1, 2, 4 })
+            {
+                await using var tx = await db.BeginTransactionAsync(token);
+                await using var remove = new NpgsqlCommand(
+                    "DELETE FROM data_replicator_distributor.transactions WHERE sequence_number=$1", db, tx);
+                remove.Parameters.AddWithValue(index);
+                Assert.Equal(1, await remove.ExecuteNonQueryAsync(token));
+                await Assert.ThrowsAsync<DataIntegrityException>(() => Verify(1));
+                await tx.RollbackAsync(token);
+            }
+        });
 }

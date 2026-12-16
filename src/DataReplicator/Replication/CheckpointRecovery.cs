@@ -155,7 +155,7 @@ public sealed partial class ReplicationEngine
         return result;
     }
 
-    private static async Task<bool> CheckReplayPathAsync(NpgsqlConnection db, PipelineDefinition pipeline,
+    internal static async Task<bool> CheckReplayPathAsync(NpgsqlConnection db, PipelineDefinition pipeline,
         StreamState stream, Lsn applied, CancellationToken token)
     {
         if (applied > stream.Captured.Lsn) return stream.Snapshot == applied;
@@ -175,7 +175,9 @@ public sealed partial class ReplicationEngine
                  OR EXISTS (SELECT FROM data_replicator_distributor.markers WHERE stream_id=$1 AND consumer_id=$3 AND upper_lsn=$2)),
                 NOT EXISTS (SELECT FROM path WHERE
                    sequence_number IS NULL OR sequence_number < 1 OR previous_lsn IS NULL OR commit_lsn > s.captured_lsn
-                   OR (predecessor IS NULL AND (previous_lsn > $2 OR previous_lsn < s.floor_lsn))
+                   OR (predecessor IS NULL AND previous_lsn <> greatest(s.floor_lsn, (
+                       SELECT t.commit_lsn FROM data_replicator_distributor.transactions t
+                       WHERE t.stream_id=$1 AND t.commit_lsn<=$2 ORDER BY t.commit_lsn DESC LIMIT 1)))
                    OR (predecessor IS NOT NULL AND (previous_lsn <> predecessor OR prior_number + 1 <> sequence_number)))
                 AND ($2=s.captured_lsn OR EXISTS (SELECT FROM path WHERE commit_lsn=s.captured_lsn AND sequence_number=s.captured_sequence))
             FROM data_replicator_distributor.streams s WHERE stream_id=$1
