@@ -70,6 +70,76 @@ public sealed class DistributorBatchIntegrationTests
         });
 
     [Fact(Skip = "Requires disposable PostgreSQL", SkipUnless = nameof(Configured))]
+    public Task BatchedReplayRollsBackBothTablesAndCheckpointOnRejectedAdvance() =>
+        RuntimeIntegrationTests.WithDatabase(async (db, _, token) =>
+        {
+            async Task Execute(string sql)
+            {
+                await using var cmd = new NpgsqlCommand(sql, db);
+                await cmd.ExecuteNonQueryAsync(token);
+            }
+
+            await Execute("CREATE TABLE a(id int PRIMARY KEY); CREATE TABLE b(id int PRIMARY KEY)");
+            var definition = new PipelineDefinition(Guid.NewGuid(), "guard", "sql", "pg",
+                [new("dbo_A", "public", "a", [new("Id", "id")]), new("dbo_B", "public", "b", [new("Id", "id")])]);
+            var id = new SourceColumn("Id", "int", 4, 10, 0, false, false, 1, 1, null, "int", 4, 10, 0);
+            var schema = new SourceSchema(Guid.NewGuid(), Guid.NewGuid(), true,
+                [new("dbo_A", "dbo", "A", 101, 201, true, 1, [id]), new("dbo_B", "dbo", "B", 102, 202, true, 1, [id])]);
+            var target = new PostgresTarget(db, definition.Id);
+            var bound = await ReplicationEngine.BindSchemaAsync(definition, schema, target, null, token);
+            await target.EnsureStateAsync(token);
+            await using (var seed = new NpgsqlCommand(
+                "UPDATE data_replicator.pipeline_state SET applied_lsn=$1, binding_signature=$2", db))
+            {
+                seed.Parameters.AddWithValue(At(1).Lsn.ToArray());
+                seed.Parameters.AddWithValue(bound.Signature);
+                Assert.Equal(1, await seed.ExecuteNonQueryAsync(token));
+            }
+
+            // Fill one batch before the operation on the second table and the checkpoint.
+            var first = Enumerable.Range(1, 256).Select(i => new Change(0, ChangeOperation.Insert, [i], null));
+            Task Advance(Position expected, ChangeOperation final = ChangeOperation.Insert) =>
+                target.AdvanceAsync(expected, At(3), bound.Signature, bound,
+                    new CdcTransaction(At(3), [.. first, new Change(1, final, [7], null)]), token);
+
+            async Task AssertUnchanged()
+            {
+                Assert.Equal(At(1), (await target.ReadStateAsync(null, false, token)).Checkpoint);
+                await using var cmd = new NpgsqlCommand("SELECT NOT EXISTS (SELECT FROM a) AND NOT EXISTS (SELECT FROM b)", db);
+                Assert.Equal(true, await cmd.ExecuteScalarAsync(token));
+            }
+
+            await Assert.ThrowsAsync<ReplicationException>(() => Advance(At(2)));
+            await AssertUnchanged();
+
+            await Execute("ALTER TABLE b ADD COLUMN extra text");
+            await Assert.ThrowsAsync<ReinitializationRequiredException>(() => Advance(At(1)));
+            await AssertUnchanged();
+            await Execute("ALTER TABLE b DROP COLUMN extra");
+
+            var missing = await Assert.ThrowsAsync<TransactionApplyException>(() => Advance(At(1), ChangeOperation.Delete));
+            Assert.Equal(At(3).Lsn, missing.Lsn);
+            await AssertUnchanged();
+
+            await Execute("""
+                CREATE FUNCTION suppress_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+                CREATE TRIGGER suppress BEFORE UPDATE OF applied_lsn ON data_replicator.pipeline_state
+                    FOR EACH ROW EXECUTE FUNCTION suppress_checkpoint();
+                """);
+            var suppressed = await Assert.ThrowsAsync<TransactionApplyException>(() => Advance(At(1)));
+            Assert.Equal(At(3).Lsn, suppressed.Lsn);
+            await AssertUnchanged();
+            await Execute("DROP TRIGGER suppress ON data_replicator.pipeline_state");
+
+            await Advance(At(1));
+            Assert.Equal(At(3), (await target.ReadStateAsync(null, false, token)).Checkpoint);
+            await using var verify = new NpgsqlCommand("""
+                SELECT count(*)=256 AND min(id)=1 AND max(id)=256 AND (SELECT id FROM b)=7 FROM a
+                """, db);
+            Assert.Equal(true, await verify.ExecuteScalarAsync(token));
+        });
+
+    [Fact(Skip = "Requires disposable PostgreSQL", SkipUnless = nameof(Configured))]
     public Task OptimizedAdvanceRequiresAnExactUnpausedCheckpoint() =>
         RuntimeIntegrationTests.WithDatabase(async (db, _, token) =>
         {

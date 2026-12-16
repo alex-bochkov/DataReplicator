@@ -231,18 +231,15 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         return constraints.ToArray();
     }
 
-    private const string WriteSettings = """
-                SET LOCAL synchronous_commit = on;
-                SET LOCAL lock_timeout = '5s';
-                SET CONSTRAINTS ALL DEFERRED;
-                """;
+    private static readonly string[] WriteSettings =
+        ["SET LOCAL synchronous_commit = on", "SET LOCAL lock_timeout = '5s'", "SET CONSTRAINTS ALL DEFERRED"];
 
     public async Task<NpgsqlTransaction> BeginWriteAsync(CancellationToken token)
     {
         var transaction = await connection.BeginTransactionAsync(token);
         try
         {
-            await using var command = Command(WriteSettings, transaction);
+            await using var command = Command(string.Join("; ", WriteSettings), transaction);
             await command.ExecuteNonQueryAsync(token);
             return transaction;
         }
@@ -404,10 +401,11 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
     }
 
     public async Task ApplyAsync(BoundPipeline pipeline, CdcTransaction changes, NpgsqlTransaction transaction,
-        bool staging, CancellationToken token)
+        bool staging, CancellationToken token, NpgsqlBatchCommand? checkpoint = null)
     {
         try
         {
+            var remaining = changes.Changes.Count;
             foreach (var chunk in Batches(changes.Changes))
             {
                 await using var batch = new NpgsqlBatch(connection, transaction);
@@ -416,6 +414,9 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
                     batch.BatchCommands.Add(WriteCommand(pipeline.Tables[change.TableIndex], change, staging));
                 }
 
+                remaining -= chunk.Length;
+                if (remaining == 0 && checkpoint is not null)
+                    batch.BatchCommands.Add(checkpoint);
                 await batch.ExecuteNonQueryAsync(token);
                 for (var index = 0; index < chunk.Length; index++)
                 {
@@ -425,7 +426,11 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
                         throw new DataIntegrityException($"The CDC mutation affected an unexpected number of rows in {table}.");
                     }
                 }
+                if (remaining == 0 && checkpoint is not null && checkpoint.RecordsAffected != 1)
+                    throw new DataIntegrityException("The destination checkpoint was not updated.");
             }
+            if (remaining != 0)
+                throw new DataIntegrityException("The transaction length changed during replay.");
         }
         catch (Exception exception) when (exception is ReplicationException or NpgsqlException or TimeoutException)
         {
@@ -442,45 +447,23 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         }
 
         await using var transaction = await connection.BeginTransactionAsync(token);
-        await RequireCheckpointAsync(transaction, expected, signature, token);
-
-        if (changes is not null)
+        int[] affected = changes?.Changes switch
         {
-            // Take relation locks before checking the committed target identities used by these commands.
-            var affected = changes.Changes is StagedChanges staged
-                ? Enumerable.Range(0, staged.TableCounts.Length).Where(i => staged.TableCounts[i] > 0).ToArray()
-                : changes.Changes.Select(change => change.TableIndex).Distinct().Order().ToArray();
-            var names = string.Join(", ", affected.Select(index => pipeline.Tables[index].LiveSql));
-            await using var inspection = new NpgsqlBatch(connection, transaction);
-            inspection.BatchCommands.Add(new NpgsqlBatchCommand($"LOCK TABLE {names} IN ROW EXCLUSIVE MODE"));
-            foreach (var index in affected)
-            {
-                var mapping = pipeline.Tables[index].Mapping;
-                var inspect = new NpgsqlBatchCommand(InspectTable);
-                inspect.Parameters.AddWithValue("schema", mapping.TargetSchema);
-                inspect.Parameters.AddWithValue("table", mapping.TargetTable);
-                inspection.BatchCommands.Add(inspect);
-            }
+            null => [],
+            StagedChanges staged => Enumerable.Range(0, staged.TableCounts.Length)
+                .Where(i => staged.TableCounts[i] > 0).ToArray(),
+            var rows => rows.Select(change => change.TableIndex).Distinct().Order().ToArray()
+        };
+        await RequireReadyAsync(transaction, expected, signature, pipeline, affected, token);
 
-            await using (var shapes = await inspection.ExecuteReaderAsync(token))
-            {
-                for (var i = 0; i < affected.Length; i++)
-                {
-                    var table = pipeline.Tables[affected[i]];
-                    if (i != 0 && !await shapes.NextResultAsync(token))
-                        throw new DataIntegrityException("Incomplete target metadata during replay.");
-                    var current = await ReadShapeAsync(shapes, table.Mapping, token);
-                    if (BoundPipeline.Fingerprint(current) != BoundPipeline.Fingerprint(table.Target))
-                    {
-                        throw new ReinitializationRequiredException($"The destination schema for {table.Mapping.TargetName} changed.");
-                    }
-                }
-            }
+        // The last DML batch also writes the checkpoint. Keep COMMIT separate so
+        // row counts and the staged reader's final integrity check can veto it.
+        if (changes is { Changes.Count: > 0 })
+            await ApplyAsync(pipeline, changes, transaction, staging: false, token,
+                CheckpointCommand(through, signature, initialized: false));
+        else
+            await SaveCheckpointAsync(transaction, through, signature, initialized: false, token);
 
-            await ApplyAsync(pipeline, changes, transaction, staging: false, token);
-        }
-
-        await SaveCheckpointAsync(transaction, through, signature, initialized: false, token);
         try
         {
             await transaction.CommitAsync(token);
@@ -618,7 +601,15 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
     private async Task SaveCheckpointAsync(NpgsqlTransaction transaction, Position position, string signature,
         bool initialized, CancellationToken token)
     {
-        await using var command = StateCommand("""
+        await using var batch = new NpgsqlBatch(connection, transaction);
+        batch.BatchCommands.Add(CheckpointCommand(position, signature, initialized));
+        if (await batch.ExecuteNonQueryAsync(token) != 1)
+            throw new DataIntegrityException("The destination checkpoint was not updated.");
+    }
+
+    private NpgsqlBatchCommand CheckpointCommand(Position position, string signature, bool initialized)
+    {
+        var command = new NpgsqlBatchCommand("""
             UPDATE data_replicator.pipeline_state
             SET applied_lsn = @lsn, source_commit_time = @source_time, binding_signature = @signature,
                 applied_at = clock_timestamp(), last_error = NULL, failed_lsn = NULL,
@@ -626,30 +617,66 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
                 validated_at = CASE WHEN @initialized THEN NULL ELSE validated_at END,
                 validation = CASE WHEN @initialized THEN '[]'::jsonb ELSE validation END
             WHERE pipeline_id = @id
-            """, transaction);
+            """);
+        command.Parameters.AddWithValue("id", pipelineId);
         command.Parameters.AddWithValue("lsn", position.Lsn.ToArray());
         command.Parameters.AddWithValue("source_time", NpgsqlDbType.Timestamp, (object?)position.SourceTime ?? DBNull.Value);
         command.Parameters.AddWithValue("signature", signature);
         command.Parameters.AddWithValue("initialized", initialized);
-        await command.ExecuteNonQueryAsync(token);
+        return command;
     }
 
-    // Lock and compare the prior position in the same round trip as the
-    // transaction settings. Do not transfer/deserialize validation history
-    // for every replayed commit.
-    private async Task RequireCheckpointAsync(NpgsqlTransaction tx, Position expected, string signature, CancellationToken token)
+    // Inspect the checkpoint and affected tables in one round trip, in lock order.
+    // This batch performs no mutations even if the guard returns no row.
+    private async Task RequireReadyAsync(NpgsqlTransaction tx, Position expected, string signature,
+        BoundPipeline pipeline, int[] affected, CancellationToken token)
     {
-        await using var check = StateCommand(WriteSettings + """
+        await using var batch = new NpgsqlBatch(connection, tx);
+        foreach (var setting in WriteSettings)
+            batch.BatchCommands.Add(new NpgsqlBatchCommand(setting));
+
+        var check = new NpgsqlBatchCommand("""
             SELECT 1 FROM data_replicator.pipeline_state
             WHERE pipeline_id=@id AND applied_lsn=@lsn AND source_commit_time IS NOT DISTINCT FROM @time
               AND binding_signature=@signature AND NOT paused AND reinitialize_reason IS NULL
             FOR UPDATE
-            """, tx);
+            """);
+        check.Parameters.AddWithValue("id", pipelineId);
         check.Parameters.AddWithValue("lsn", expected.Lsn.ToArray());
         check.Parameters.AddWithValue("time", NpgsqlDbType.Timestamp, (object?)expected.SourceTime ?? DBNull.Value);
         check.Parameters.AddWithValue("signature", signature);
-        if (await check.ExecuteScalarAsync(token) is not 1)
+        batch.BatchCommands.Add(check);
+        if (affected.Length > 0)
+        {
+            var names = string.Join(", ", affected.Select(index => pipeline.Tables[index].LiveSql));
+            batch.BatchCommands.Add(new NpgsqlBatchCommand($"LOCK TABLE {names} IN ROW EXCLUSIVE MODE"));
+            foreach (var index in affected)
+            {
+                var mapping = pipeline.Tables[index].Mapping;
+                var inspect = new NpgsqlBatchCommand(InspectTable);
+                inspect.Parameters.AddWithValue("schema", mapping.TargetSchema);
+                inspect.Parameters.AddWithValue("table", mapping.TargetTable);
+                batch.BatchCommands.Add(inspect);
+            }
+        }
+
+        await using var reader = await batch.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token) || reader.GetInt32(0) != 1)
             throw new ReplicationException("The destination checkpoint or pipeline state changed. Reloading the saved checkpoint.");
+        foreach (var index in affected)
+        {
+            var table = pipeline.Tables[index];
+            if (!await reader.NextResultAsync(token))
+                throw new DataIntegrityException("Incomplete target metadata during replay.");
+            var current = await ReadShapeAsync(reader, table.Mapping, token);
+            var bound = table.Target;
+            // Record equality compares arrays by identity. Check both arrays by
+            // value, then compare all remaining fields without serializing them.
+            if (!current.Key.AsSpan().SequenceEqual(bound.Key)
+                || !current.Columns.AsSpan().SequenceEqual(bound.Columns)
+                || (current with { Key = bound.Key, Columns = bound.Columns }) != bound)
+                throw new ReinitializationRequiredException($"The destination schema for {table.Mapping.TargetName} changed.");
+        }
     }
 
     private static void AddValues(NpgsqlBatchCommand command, BoundColumn[] columns, object?[] values)
