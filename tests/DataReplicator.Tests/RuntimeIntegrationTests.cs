@@ -212,9 +212,10 @@ public sealed class RuntimeIntegrationTests
         Assert.True((normal with { Tables = [new TableProgress("target", Validation: new("target", 2, 2, 1, 1))] }).HasAlert);
     }
 
-    internal static async Task WithDatabase(Func<NpgsqlConnection, string, CancellationToken, Task> test)
+    internal static async Task WithDatabase(Func<NpgsqlConnection, string, CancellationToken, Task> test,
+        int timeoutSeconds = 45)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
         var token = deadline.Token;
         var name = "dr_runtime_" + Guid.NewGuid().ToString("N");
         var config = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("DR_TEST_POSTGRES"))

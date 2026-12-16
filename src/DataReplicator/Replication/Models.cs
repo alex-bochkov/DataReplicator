@@ -110,7 +110,9 @@ internal sealed record TargetTable(
 internal sealed record TargetForeignKey(
     uint Child, uint Parent, bool Deferrable, string DeleteAction, string UpdateAction, string Definition);
 
-internal sealed record BoundColumn(SourceColumn Source, TargetColumn Target, NpgsqlDbType Type);
+internal record CodecColumn(SourceColumn Source, NpgsqlDbType Type);
+internal sealed record BoundColumn(SourceColumn Source, TargetColumn Target, NpgsqlDbType Type)
+    : CodecColumn(Source, Type);
 
 internal sealed record BoundTable(
     int Index, SourceTable Source, TableMapping Mapping, TargetTable Target, BoundColumn[] Columns, int[] KeyIndexes)
@@ -143,11 +145,20 @@ internal enum ChangeOperation { Delete = 1, Insert = 2, BeforeUpdate = 3, AfterU
 internal sealed record CdcRow(Lsn Commit, int TableIndex, int Command, Lsn Sequence, ChangeOperation Operation, object?[] Values);
 internal sealed record Change(int TableIndex, ChangeOperation Operation, object?[] Values, object?[]? Before);
 internal sealed record Position(Lsn Lsn, DateTime? SourceTime);
-internal sealed record CdcTransaction(Position Position, IReadOnlyList<Change> Changes);
+internal sealed record CdcTransaction(Position Position, IReadOnlyList<Change> Changes) : IDisposable
+{
+    public void Dispose() => (Changes as StagedChanges)?.Dispose();
+}
 
 internal sealed record CdcWindow(
     Position Head, DateTime SourceNow, Position Through, IReadOnlyList<CdcTransaction> Transactions,
-    IReadOnlyDictionary<string, Lsn> Min, int[] ChangeCounts, DateTime? RetentionStart = null);
+    IReadOnlyDictionary<string, Lsn> Min, int[] ChangeCounts, DateTime? RetentionStart = null) : IDisposable
+{
+    public void Dispose()
+    {
+        foreach (var transaction in Transactions) transaction.Dispose();
+    }
+}
 
 internal sealed record PipelineState(
     Position? Checkpoint, string? Signature, bool Paused, string? ReinitializeReason,

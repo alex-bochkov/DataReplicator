@@ -38,18 +38,18 @@
     </fieldset>
     <fieldset class="panel mapping stack" disabled="@(!Model.Managed)">
         <legend>CDC window</legend>
-        <p>Each window ends at a commit boundary. If a single transaction exceeds the row or size limit, capture stops until it fits.</p>
+        <p>Large commits automatically stage on local disk, up to 1 GiB or 10 million changes per commit. Each individual row image must fit the memory window.</p>
         <div class="fields">
             <div class="stack">
                 <label asp-for="WindowTransactions">Maximum transactions</label>
                 <input asp-for="WindowTransactions" type="number" min="1" max="1000" required />
             </div>
             <div class="stack">
-                <label asp-for="WindowRows">Maximum rows</label>
+                <label asp-for="WindowRows">In-memory rows</label>
                 <input asp-for="WindowRows" type="number" min="2" max="1000000" required />
             </div>
             <div class="stack">
-                <label asp-for="WindowMiB">Maximum size (MiB)</label>
+                <label asp-for="WindowMiB">Memory window (MiB)</label>
                 <input asp-for="WindowMiB" type="number" min="1" max="512" required />
             </div>
         </div>

@@ -39,7 +39,7 @@ internal sealed partial class PostgresDistributor
             {
                 // Large and non-inline records use the single-commit path.
                 // An absent record must still report a gap.
-                var single = await store.NextAsync(bound, after, through, token);
+                var single = await store.NextAsync(bound, after, through, token, exactPredecessor: delivered.HasValue);
                 delivered = single.Position.Lsn;
                 return single;
             }

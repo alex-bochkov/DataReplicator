@@ -94,3 +94,18 @@ CREATE TABLE IF NOT EXISTS data_replicator_distributor.schema_reviews (
     PRIMARY KEY(stream_id,after_lsn,fingerprint)
 );
 INSERT INTO data_replicator_distributor.schema_version(version) VALUES (2) ON CONFLICT DO NOTHING;
+
+-- One v2 manifest per large commit. Its chunks, digest, sequence and stream
+-- checkpoint belong to the same transaction. Write the manifest last after
+-- hashing each ordered chunk. Normal v1 payloads remain inline and unchanged.
+CREATE TABLE IF NOT EXISTS data_replicator_distributor.transaction_chunks (
+    stream_id uuid NOT NULL,
+    commit_lsn bytea NOT NULL,
+    chunk_index integer NOT NULL CHECK (chunk_index BETWEEN 0 AND 1023),
+    chunk_data bytea NOT NULL CHECK (octet_length(chunk_data) BETWEEN 1 AND 1048576),
+    PRIMARY KEY (stream_id, commit_lsn, chunk_index),
+    FOREIGN KEY (stream_id, commit_lsn)
+        REFERENCES data_replicator_distributor.transactions(stream_id, commit_lsn)
+        ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+);
+INSERT INTO data_replicator_distributor.schema_version(version) VALUES (3) ON CONFLICT DO NOTHING;

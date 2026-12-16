@@ -308,6 +308,37 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         await command.ExecuteNonQueryAsync(token);
     }
 
+    // A row-count limit alone can materialize an entire staged LOB transaction.
+    // Flush at 1 MiB of estimated image data, allowing one larger mutation.
+    private static IEnumerable<Change[]> Batches(IReadOnlyList<Change> changes)
+    {
+        if (changes is not StagedChanges) return changes.Chunk(WriteBatchSize);
+        return Bounded();
+
+        IEnumerable<Change[]> Bounded()
+        {
+            static long Size(object?[]? values) => values?.Sum(value => value switch
+            {
+                string text => text.Length * 2L + 32,
+                byte[] bytes => bytes.Length + 32L,
+                _ => 40L
+            }) ?? 0;
+
+            var chunk = new List<Change>(WriteBatchSize);
+            long size = 0;
+            foreach (var change in changes)
+            {
+                size += Size(change.Values) + Size(change.Before);
+                chunk.Add(change);
+                if (size < StagedChanges.ChunkBytes && chunk.Count < WriteBatchSize) continue;
+                yield return chunk.ToArray();
+                chunk.Clear();
+                size = 0;
+            }
+            if (chunk.Count != 0) yield return chunk.ToArray();
+        }
+    }
+
     // The source snapshot may already include some of the captured changes.
     // Replace by key in private staging only. The strict live path below must
     // still reject a missing row or a conflicting insert.
@@ -317,7 +348,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         var deltas = new long[pipeline.Tables.Length];
         try
         {
-            foreach (var chunk in changes.Changes.Chunk(WriteBatchSize))
+            foreach (var chunk in Batches(changes.Changes))
             {
                 await using var batch = new NpgsqlBatch(connection, transaction);
                 var operations = new List<(int Table, bool Insert)>(chunk.Length * 2);
@@ -377,7 +408,7 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
     {
         try
         {
-            foreach (var chunk in changes.Changes.Chunk(WriteBatchSize))
+            foreach (var chunk in Batches(changes.Changes))
             {
                 await using var batch = new NpgsqlBatch(connection, transaction);
                 foreach (var change in chunk)
@@ -416,7 +447,9 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         if (changes is not null)
         {
             // Take relation locks before checking the committed target identities used by these commands.
-            var affected = changes.Changes.Select(change => change.TableIndex).Distinct().Order().ToArray();
+            var affected = changes.Changes is StagedChanges staged
+                ? Enumerable.Range(0, staged.TableCounts.Length).Where(i => staged.TableCounts[i] > 0).ToArray()
+                : changes.Changes.Select(change => change.TableIndex).Distinct().Order().ToArray();
             var names = string.Join(", ", affected.Select(index => pipeline.Tables[index].LiveSql));
             await using var inspection = new NpgsqlBatch(connection, transaction);
             inspection.BatchCommands.Add(new NpgsqlBatchCommand($"LOCK TABLE {names} IN ROW EXCLUSIVE MODE"));

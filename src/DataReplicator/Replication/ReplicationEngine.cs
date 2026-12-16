@@ -108,7 +108,7 @@ public sealed partial class ReplicationEngine(
                         run.SetActionError("Validation requires an initialized, running pipeline.");
                     }
 
-                    var health = await source.ReadWindowAsync(bound, state.Checkpoint, state.Checkpoint.Lsn, token);
+                    using var health = await source.ReadWindowAsync(bound, state.Checkpoint, state.Checkpoint.Lsn, token);
                     run.SetWindow(bound, health, showPending: false);
                     return false;
                 }
@@ -119,7 +119,7 @@ public sealed partial class ReplicationEngine(
                     return true;
                 }
 
-                var window = await source.ReadWindowAsync(bound, state.Checkpoint, null, token);
+                using var window = await source.ReadWindowAsync(bound, state.Checkpoint, null, token);
                 run.SetWindow(bound, window);
                 var reached = await ApplyLiveAsync(bound, target, window, state.Checkpoint, run,
                     stopForAction: true, token);
@@ -231,7 +231,7 @@ public sealed partial class ReplicationEngine(
         var through = fence.Lower;
         while (through.Lsn < upper.Lsn)
         {
-            var window = await source.ReadWindowAsync(bound, through, upper.Lsn, token);
+            using var window = await source.ReadWindowAsync(bound, through, upper.Lsn, token);
             if (window.Head.Lsn < upper.Lsn || window.Through.Lsn <= through.Lsn || window.Through.Lsn > upper.Lsn)
                 throw new ReplicationException("CDC no longer covers the snapshot boundary. The staged copy was discarded.");
             if (validationHead is null) run.SetWindow(bound, window, showPending: false);
@@ -283,7 +283,7 @@ public sealed partial class ReplicationEngine(
         {
             while (checkpoint.Lsn < marker.Lsn)
             {
-                var window = await source.ReadWindowAsync(bound, checkpoint, marker.Lsn, token);
+                using var window = await source.ReadWindowAsync(bound, checkpoint, marker.Lsn, token);
                 if (window.Head.Lsn < marker.Lsn || window.Through.Lsn <= checkpoint.Lsn)
                     throw new ReplicationException("CDC no longer covers the validation endpoint.");
                 run.SetWindow(bound, window);

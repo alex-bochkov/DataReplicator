@@ -11,25 +11,7 @@ internal static class ColumnTypes
             throw Incompatible(source, target);
         }
 
-        var (postgres, type) = source.Type switch
-        {
-            "bit" => ("bool", NpgsqlDbType.Boolean),
-            "tinyint" or "smallint" => ("int2", NpgsqlDbType.Smallint),
-            "int" => ("int4", NpgsqlDbType.Integer),
-            "bigint" => ("int8", NpgsqlDbType.Bigint),
-            "real" => ("float4", NpgsqlDbType.Real),
-            "float" => ("float8", NpgsqlDbType.Double),
-            "decimal" or "numeric" or "money" or "smallmoney" when source.Precision <= 28
-                => ("numeric", NpgsqlDbType.Numeric),
-            "varchar" or "nvarchar" or "char" or "nchar" => (target.Type, NpgsqlDbType.Text),
-            "binary" or "varbinary" or "timestamp" => ("bytea", NpgsqlDbType.Bytea),
-            "uniqueidentifier" => ("uuid", NpgsqlDbType.Uuid),
-            "date" => ("date", NpgsqlDbType.Date),
-            "time" => ("time", NpgsqlDbType.Time),
-            "smalldatetime" or "datetime" or "datetime2" => ("timestamp", NpgsqlDbType.Timestamp),
-            "datetimeoffset" => ("timestamptz", NpgsqlDbType.TimestampTz),
-            _ => throw Incompatible(source, target)
-        };
+        var (postgres, type) = Projection(source, target.Type);
         if (target.Type != postgres || !CompatibleChangeType(source)
             || type == NpgsqlDbType.Text && target.Type is not ("text" or "varchar")
             || !FitsTypeModifier(source, target, type))
@@ -45,6 +27,29 @@ internal static class ColumnTypes
 
         return target.Type == "varchar" ? NpgsqlDbType.Varchar : type;
     }
+
+    public static CodecColumn Codec(SourceColumn source) => new(source, Projection(source, "text").Type);
+
+    private static (string Name, NpgsqlDbType Type) Projection(SourceColumn source, string textType) =>
+        source.Type switch
+        {
+            "bit" => ("bool", NpgsqlDbType.Boolean),
+            "tinyint" or "smallint" => ("int2", NpgsqlDbType.Smallint),
+            "int" => ("int4", NpgsqlDbType.Integer),
+            "bigint" => ("int8", NpgsqlDbType.Bigint),
+            "real" => ("float4", NpgsqlDbType.Real),
+            "float" => ("float8", NpgsqlDbType.Double),
+            "decimal" or "numeric" or "money" or "smallmoney" when source.Precision <= 28
+                => ("numeric", NpgsqlDbType.Numeric),
+            "varchar" or "nvarchar" or "char" or "nchar" => (textType, NpgsqlDbType.Text),
+            "binary" or "varbinary" or "timestamp" => ("bytea", NpgsqlDbType.Bytea),
+            "uniqueidentifier" => ("uuid", NpgsqlDbType.Uuid),
+            "date" => ("date", NpgsqlDbType.Date),
+            "time" => ("time", NpgsqlDbType.Time),
+            "smalldatetime" or "datetime" or "datetime2" => ("timestamp", NpgsqlDbType.Timestamp),
+            "datetimeoffset" => ("timestamptz", NpgsqlDbType.TimestampTz),
+            _ => throw new ReplicationException($"Unsupported SQL Server type for {source.Name} ({source.Type}).")
+        };
 
     public static object? Normalize(BoundColumn column, object value) => Normalize(column.Source, value);
 

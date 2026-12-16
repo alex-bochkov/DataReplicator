@@ -85,6 +85,7 @@ public sealed partial class ReplicationEngine
             await tx.CommitAsync(token);
             return true;
         }
+        using var captured = window;
         if (fromReader) run.BeatReader();
         try
         {
@@ -190,7 +191,8 @@ public sealed partial class ReplicationEngine
         var cursor = store.OpenCursor(bound, stream.Captured.Lsn);
         while (checkpoint.Lsn < through && budget-- > 0 && (marker is not null || !run.HasPending))
         {
-            var next = await cursor.ReadAsync(checkpoint.Lsn, budget + 1, token);
+            using var stored = await cursor.ReadAsync(checkpoint.Lsn, budget + 1, token);
+            var next = stored;
             // A marker may fall in an interval containing no mapped rows.
             if (marker is not null && next.Position.Lsn > marker.Lsn)
                 next = new CdcTransaction(marker, []);

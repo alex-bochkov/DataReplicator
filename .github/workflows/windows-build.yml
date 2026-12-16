@@ -82,6 +82,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Test CDC replication against disposable database servers
+        env:
+          DR_TEST_LARGE_COMMIT: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
         run: bash .github/scripts/integration-tests.sh
       - uses: actions/upload-artifact@v4
         if: always()

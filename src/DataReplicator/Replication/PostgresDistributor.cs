@@ -36,8 +36,8 @@ internal sealed partial class PostgresDistributor(NpgsqlConnection db, PipelineD
         {
             await using var verify = Command("SELECT max(version) FROM data_replicator_distributor.schema_version");
             var version = await verify.ExecuteScalarAsync(token);
-            if (version is 2) return;
-            if (version is not 1) throw new ReplicationException("The distributor schema version is unsupported.");
+            if (version is 3) return;
+            if (version is not (1 or 2)) throw new ReplicationException("The distributor schema version is unsupported.");
         }
         await using var tx = await db.BeginTransactionAsync(token);
         await using var migration = Command("SELECT pg_advisory_xact_lock(4452968787691197275); " + Migration.Value);
@@ -239,6 +239,18 @@ internal sealed partial class PostgresDistributor(NpgsqlConnection db, PipelineD
         {
             if (item.Position.Lsn <= prior || item.Position.Lsn > window.Through.Lsn)
                 throw new DataIntegrityException("Unordered distributor commit.");
+            if (item.Changes is StagedChanges staged)
+            {
+                if (window.Transactions.Count != 1 || item.Position != window.Through)
+                    throw new DataIntegrityException("A staged commit requires an isolated capture window.");
+                total = staged.Length;
+                if (stream.Bytes + total > capacity)
+                    throw new DistributorCapacityException(staged.Length, 0);
+                await PublishChunksAsync(staged, prior, item.Position.Lsn, token);
+                count = 1;
+                prior = item.Position.Lsn;
+                continue;
+            }
             var payload = TransactionCodec.Encode(item);
             total += payload.Length;
             if (stream.Bytes + total > capacity)
@@ -291,17 +303,17 @@ internal sealed partial class PostgresDistributor(NpgsqlConnection db, PipelineD
 
     private byte[] Digest(Lsn prior, byte[] bytes)
     {
-        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        digest.AppendData(Id.ToByteArray());
-        digest.AppendData(prior.ToArray());
+        using var digest = StartDigest(prior);
         digest.AppendData(bytes);
         return digest.GetHashAndReset();
     }
 
-    public async Task<CdcTransaction> NextAsync(BoundPipeline bound, Lsn after, Lsn through, CancellationToken token)
+    public async Task<CdcTransaction> NextAsync(BoundPipeline bound, Lsn after, Lsn through, CancellationToken token,
+        bool exactPredecessor = false)
     {
         await using var command = Command("""
-            SELECT commit_lsn,previous_lsn,payload_binary,payload_sha256
+            SELECT commit_lsn,previous_lsn,payload_binary,payload_sha256,payload_bytes,
+                   payload = '{"version":2,"format":"chunked"}'::jsonb
             FROM data_replicator_distributor.transactions
             WHERE stream_id=@id AND commit_lsn>@after AND commit_lsn<=@through
             ORDER BY commit_lsn LIMIT 1
@@ -309,10 +321,21 @@ internal sealed partial class PostgresDistributor(NpgsqlConnection db, PipelineD
         command.Parameters.AddWithValue("after", after.ToArray());
         command.Parameters.AddWithValue("through", through.ToArray());
         await using var row = await command.ExecuteReaderAsync(token);
-        if (!await row.ReadAsync(token) || row.IsDBNull(1) || row.IsDBNull(2))
+        if (!await row.ReadAsync(token) || row.IsDBNull(1))
             throw new DataIntegrityException("The distributor is missing a required commit. Restore the stream before resuming.");
         var lsn = new Lsn(row.GetFieldValue<byte[]>(0));
         var previous = new Lsn(row.GetFieldValue<byte[]>(1));
+        if (exactPredecessor && previous != after)
+            throw new TransactionApplyException(lsn, new DataIntegrityException("Broken distributor commit chain."));
+        if (row.IsDBNull(2))
+        {
+            if (previous > after || row.IsDBNull(4) || !row.GetBoolean(5))
+                throw new TransactionApplyException(lsn, StagedChanges.Damaged());
+            var digest = row.GetFieldValue<byte[]>(3);
+            var length = row.GetInt32(4);
+            await row.CloseAsync();
+            return await ReadChunksAsync(bound, previous, lsn, digest, length, token);
+        }
         var payload = row.GetFieldValue<byte[]>(2);
         return Decode(bound, after, lsn, previous, payload, row.GetFieldValue<byte[]>(3));
     }

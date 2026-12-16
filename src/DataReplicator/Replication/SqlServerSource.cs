@@ -55,7 +55,7 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
         {
             var through = positions[count - 1];
             await CheckDdlAsync(connection, transaction, pipeline, after.Lsn, through.Lsn, token);
-            var rows = await ReadRowsAsync(connection, transaction, pipeline, after.Lsn, through.Lsn, token);
+            var (rows, firstOverflow) = await ReadRowsAsync(connection, transaction, pipeline, after.Lsn, positions[0].Lsn, through.Lsn, token);
             if (rows is not null)
             {
                 var byCommit = rows.ToLookup(row => row.Commit);
@@ -93,10 +93,37 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
                 return new CdcWindow(head, sourceNow, through, transactions, minimums, changeCounts, retentionStart);
             }
 
-            if (count == 1)
+            // If every observed row is in the first commit, shrinking and
+            // sorting the same CDC range repeatedly would just hit it again.
+            if (count == 1 || firstOverflow)
             {
-                throw new TransactionApplyException(through.Lsn,
-                    new ReplicationException("One source transaction exceeds the CDC row or memory window limit. Increase the configured limit to retry."));
+                through = positions[0];
+                // Re-read only the isolated commit under the original snapshot.
+                // Each row image must still fit the configured memory budget.
+                StagedChanges? staged = null;
+                try
+                {
+                    using (var runs = new OrderedRuns(through, pipeline))
+                    {
+                        await ReadRowsAsync(connection, transaction, pipeline, after.Lsn, through.Lsn, through.Lsn, token, runs);
+                        staged = runs.Complete(token);
+                    }
+                    await transaction.CommitAsync(token);
+                    var result = new CdcWindow(head, sourceNow, through, [new CdcTransaction(through, staged)],
+                        minimums, staged.TableCounts, retentionStart);
+                    staged = null; // Ownership transfers to the returned window.
+                    return result;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    throw new TransactionApplyException(through.Lsn, new ReplicationException(
+                        "Cannot stage this commit. Check free space and permissions on the service temp directory."));
+                }
+                catch (ReplicationException error) when (error is not ReinitializationRequiredException)
+                {
+                    throw new TransactionApplyException(through.Lsn, error);
+                }
+                finally { staged?.Dispose(); }
             }
 
             count = Math.Max(1, count / 2);
@@ -386,10 +413,13 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
         }
     }
 
-    private async Task<List<CdcRow>?> ReadRowsAsync(SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline,
-        Lsn after, Lsn upper, CancellationToken token)
+    private async Task<(List<CdcRow>? Rows, bool FirstOverflow)> ReadRowsAsync(SqlConnection connection, SqlTransaction transaction, CapturePlan pipeline,
+        Lsn after, Lsn first, Lsn upper, CancellationToken token, OrderedRuns? runs = null)
     {
+        static ReplicationException RowTooLarge() => new(
+            "A single CDC row image exceeds the memory window. Increase the CDC window size and retry.");
         var rows = new List<CdcRow>();
+        var onlyFirst = true;
         long bytes = 0;
         foreach (var table in pipeline.Tables)
         {
@@ -405,17 +435,19 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
                 WHERE [__$start_lsn] > @after AND [__$start_lsn] <= @upper
                 ORDER BY [__$start_lsn], [__$command_id], [__$seqval], [__$operation]
                 """);
-            command.Parameters.Add("@rows", SqlDbType.Int).Value = remaining + 1;
+            command.Parameters.Add("@rows", SqlDbType.Int).Value = runs is null ? remaining + 1 : int.MaxValue;
             AddRange(command, after, upper);
             await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
             while (await reader.ReadAsync(token))
             {
+                var lsn = new Lsn(reader.GetFieldValue<byte[]>(0));
+                onlyFirst &= lsn == first;
+                if (runs is not null) bytes = 0;
                 if (rows.Count == settings.WindowRows)
                 {
-                    return null;
+                    return (null, onlyFirst);
                 }
 
-                var lsn = new Lsn(reader.GetFieldValue<byte[]>(0));
                 if (reader.IsDBNull(1))
                 {
                     throw new TransactionApplyException(lsn, new CaptureOrderException("A captured row has no CDC command ID."));
@@ -427,7 +459,8 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
                 var lobSize = reader.GetInt64(4);
                 if (lobSize > windowBytes - bytes)
                 {
-                    return null;
+                    if (runs is not null) throw RowTooLarge();
+                    return (null, onlyFirst);
                 }
 
                 var values = new object?[table.Columns.Length];
@@ -451,15 +484,18 @@ internal sealed partial class SqlServerSource(DatabaseConnections connections, s
                     };
                     if (bytes > windowBytes)
                     {
-                        return null;
+                        if (runs is not null) throw RowTooLarge();
+                        return (null, onlyFirst);
                     }
                 }
 
-                rows.Add(new CdcRow(lsn, table.Index, commandId, sequence, operation, values));
+                var row = new CdcRow(lsn, table.Index, commandId, sequence, operation, values);
+                if (runs is null) rows.Add(row);
+                else runs.Add(row);
             }
         }
 
-        return rows;
+        return (rows, false);
     }
 
     private SqlCommand Command(SqlConnection connection, SqlTransaction? transaction, string sql) =>

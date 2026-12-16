@@ -10,7 +10,11 @@ public sealed partial class ReplicationIntegrationTests
 {
     [Fact(Skip = "Set DR_TEST_SQLSERVER and DR_TEST_POSTGRES to disposable database servers.",
         SkipUnless = nameof(DatabasesConfigured))]
-    public async Task DistributorSurvivesInterruptedCommitsAndIsolatesTwoSubscribers()
+    public Task DistributorSurvivesInterruptedCommitsAndIsolatesTwoSubscribers() =>
+        WithSharedStreamDatabasesAsync(ExerciseSharedStreamAsync);
+
+    private static async Task WithSharedStreamDatabasesAsync(
+        Func<string, string, string, string, string, string, CancellationToken, Task> exercise)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var token = timeout.Token;
@@ -42,7 +46,7 @@ public sealed partial class ReplicationIntegrationTests
                 { UserID = login, Password = password, IntegratedSecurity = false };
             string Postgres(string db) => new NpgsqlConnectionStringBuilder(pgAdmin.ConnectionString)
                 { Database = db }.ConnectionString;
-            await ExerciseSharedStreamAsync(source.ConnectionString, login, reader.ConnectionString, Postgres(databases[0]),
+            await exercise(source.ConnectionString, login, reader.ConnectionString, Postgres(databases[0]),
                 Postgres(databases[1]), Postgres(databases[2]), token);
         }
         finally
