@@ -57,5 +57,17 @@ finally {
         Stop-Service -Name $name -ErrorAction Continue
         & sc.exe delete $name
     }
-    if (Test-Path $install) { Remove-Item -LiteralPath $install -Recurse -Force }
+    # The service can report Stopped before Windows releases its executable.
+    # Retry only cleanup of this run's private directory. A persistent lock fails CI.
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (Test-Path -LiteralPath $install) {
+        try {
+            Remove-Item -LiteralPath $install -Recurse -Force -ErrorAction Stop
+            break
+        }
+        catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            if ([DateTime]::UtcNow -ge $deadline) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
 }
