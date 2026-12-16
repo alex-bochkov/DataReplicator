@@ -15,3 +15,9 @@ Each drill provisions isolated containers, random credentials and a new service 
 - Each drill requires all 128 committed ledger records, absence of the rolled-back sentinel, a post-promotion update, matching destination checkpoint and distributor acknowledgement and exactly one snapshot. The measured interval runs from the start of the role change through observation of that new update on the target. The test fails at 60 seconds or longer.
 
 In production, independently verify single-writer fencing, listener routing, matching login SIDs, CDC job ownership, replication durability and recovery times with your deployment's cluster manager. Stop and investigate any changed recovery fork, missing CDC interval, conflicting checkpoint or failed data comparison. Do not override an integrity check to satisfy a time objective.
+
+## Source identity on upgrade
+
+Standalone databases retain their existing database GUID binding. For availability groups, capture now binds to the group database ID and verifies the writable primary. Synchronized replicas can have different physical database GUIDs. Both modes still require the same recovery fork, ordered capture metadata, CDC retention and checkpoint continuity. A different AG database ID, removal from the group or a changed fork requires review.
+
+Before upgrading an existing AG subscription bound to a physical GUID, plan a new stream and fresh destination snapshot. An old physical GUID alone cannot prove group membership. Preserve the original stream, target and checkpoints for rollback until you verify the replacement. Never edit a signature or mark a missing CDC interval as delivered.

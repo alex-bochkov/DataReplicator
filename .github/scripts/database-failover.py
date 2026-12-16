@@ -196,7 +196,9 @@ def create_group(a, b, pipe):
 def switch_ag(a, b, listener, pipe):
     identity = f"""SELECT d.group_database_id, r.database_guid, r.family_guid, r.recovery_fork_guid FROM sys.databases d
         JOIN sys.database_recovery_status r ON d.database_id=r.database_id WHERE d.name = N'{pipe.name}'"""
-    print("Initial AG identity:", sql(a, identity))
+    initial = sql(a, identity).split()
+    stored = pipe.query("SELECT source_identity FROM data_replicator_distributor.streams", pipe.name)
+    ui.check(initial[0].lower() == stored.lower(), "Capture did not bind to the AG database identity")
     pipe.write_ledger()
     pipe.verify_ledger("handoff")
     ui.check(sql(a, "SELECT COUNT(*) FROM sys.dm_hadr_database_replica_states "
@@ -208,7 +210,9 @@ def switch_ag(a, b, listener, pipe):
     sql(b, "ALTER AVAILABILITY GROUP dr_ag SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=0)")
     ready(lambda: sql(b, f"SELECT sys.fn_hadr_is_primary_replica(N'{pipe.name}')") == "1", "New primary")
     ready(lambda: sql(b, f"SELECT state_desc FROM sys.databases WHERE name=N'{pipe.name}'") == "ONLINE", "Recovery")
-    print("Promoted AG identity:", sql(b, identity))
+    promoted = sql(b, identity).split()
+    ui.check(initial[0] == promoted[0] and initial[2:] == promoted[2:], "AG identity or recovery history changed")
+    print("Matched AG identity, database family and recovery fork after promotion")
     sql(b, "EXEC sys.sp_cdc_add_job @job_type=N'capture', @pollinginterval=1", pipe.name)
     pipe.sql_container = b
     listener.move(b)

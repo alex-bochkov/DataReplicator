@@ -207,7 +207,12 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
     private async Task<SourceSchema> InspectAsync(SqlConnection connection, SqlTransaction? transaction, CancellationToken token)
     {
         await using var command = Command(connection, transaction, """
-            SELECT ds.is_cdc_enabled, ds.snapshot_isolation_state, rs.database_guid, rs.recovery_fork_guid
+            -- Physical database GUIDs can differ across synchronized replicas.
+            -- Only the AG database identity can follow a planned role change.
+            SELECT ds.is_cdc_enabled, ds.snapshot_isolation_state,
+                   COALESCE(ds.group_database_id, rs.database_guid), rs.recovery_fork_guid,
+                   CASE WHEN ds.group_database_id IS NULL OR DATABASEPROPERTYEX(DB_NAME(), 'Updateability') = N'READ_WRITE'
+                        THEN 1 ELSE 0 END
             FROM sys.databases AS ds
             LEFT JOIN sys.database_recovery_status AS rs ON rs.database_id = ds.database_id
             WHERE ds.database_id = DB_ID();
@@ -250,6 +255,9 @@ internal sealed class SqlServerSource(DatabaseConnections connections, string en
         {
             throw new ReplicationException("The SQL Server login must be able to read the source database GUID and recovery fork.");
         }
+
+        if (reader.GetInt32(4) != 1)
+            throw new ReplicationException("The availability group database is not writable. Connect to the current primary.");
 
         var snapshot = reader.GetByte(1) == 1;
         var databaseId = reader.GetGuid(2);
