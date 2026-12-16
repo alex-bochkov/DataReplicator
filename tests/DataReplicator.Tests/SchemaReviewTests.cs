@@ -137,7 +137,8 @@ public sealed class SchemaReviewTests
             });
             await using var oldVersion = new NpgsqlCommand("""
                 DROP TABLE data_replicator_distributor.markers, data_replicator_distributor.schema_reviews;
-                DELETE FROM data_replicator_distributor.schema_version WHERE version=2;
+                DROP TABLE data_replicator_distributor.transaction_chunks;
+                DELETE FROM data_replicator_distributor.schema_version WHERE version>=2;
                 UPDATE data_replicator_distributor.streams SET capture_signature=@signature;
                 CREATE TABLE parent (id integer PRIMARY KEY, label text);
                 """, db);

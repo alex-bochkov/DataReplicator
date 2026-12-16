@@ -10,7 +10,7 @@ internal static class TransactionCodec
 {
     private const uint Version = 0x01545244; // DRT, version 1
     private const int MaxChanges = 1_000_000;
-    private static readonly UTF8Encoding Utf8 = new(false, throwOnInvalidBytes: true);
+    internal static readonly UTF8Encoding Utf8 = new(false, throwOnInvalidBytes: true);
 
     private enum Tag : byte
     {
@@ -21,82 +21,88 @@ internal static class TransactionCodec
 
     public static byte[] Encode(CdcTransaction transaction)
     {
-        if (transaction.Position.Lsn.IsZero || transaction.Position.SourceTime?.Kind == DateTimeKind.Local
-            || transaction.Changes.Count > MaxChanges)
+        if (transaction.Changes is StagedChanges || transaction.Changes.Count > MaxChanges) throw Invalid();
+        using var buffer = new MemoryStream();
+        using var writer = new BinaryWriter(buffer, Utf8, leaveOpen: true);
+        WriteHeader(writer, transaction.Position, transaction.Changes.Count);
+        foreach (var change in transaction.Changes) WriteChange(writer, change);
+        return buffer.ToArray();
+    }
+
+    internal static void WriteHeader(BinaryWriter writer, Position position, int count)
+    {
+        if (position.Lsn.IsZero || position.SourceTime?.Kind == DateTimeKind.Local || count < 0)
+            throw Invalid();
+        writer.Write(Version);
+        writer.Write(position.Lsn.ToArray());
+        writer.Write(position.SourceTime?.ToBinary() ?? -1L);
+        writer.Write(count); // Zero represents a capture watermark.
+    }
+
+    internal static void WriteChange(BinaryWriter writer, Change change)
+    {
+        if (change.TableIndex < 0 || !IsOperation(change.Operation)
+            || (change.Operation == ChangeOperation.AfterUpdate) != (change.Before is not null)
+            || change.Before is not null && change.Before.Length != change.Values.Length)
         {
             throw Invalid();
         }
 
-        using var buffer = new MemoryStream();
-        using var writer = new BinaryWriter(buffer, Utf8, leaveOpen: true);
-        writer.Write(Version);
-        writer.Write(transaction.Position.Lsn.ToArray());
-        writer.Write(transaction.Position.SourceTime?.ToBinary() ?? -1L);
-        writer.Write(transaction.Changes.Count); // Zero represents a capture watermark.
-        foreach (var change in transaction.Changes)
+        writer.Write(change.TableIndex);
+        writer.Write((byte)change.Operation);
+        WriteValues(writer, change.Values);
+        if (change.Before is not null)
         {
-            if (change.TableIndex < 0 || !IsOperation(change.Operation)
-                || (change.Operation == ChangeOperation.AfterUpdate) != (change.Before is not null)
-                || change.Before is not null && change.Before.Length != change.Values.Length)
-            {
-                throw Invalid();
-            }
-
-            writer.Write(change.TableIndex);
-            writer.Write((byte)change.Operation);
-            WriteValues(writer, change.Values);
-            if (change.Before is not null)
-            {
-                WriteValues(writer, change.Before);
-            }
+            WriteValues(writer, change.Before);
         }
-
-        return buffer.ToArray();
     }
 
     public static CdcTransaction Decode(byte[] payload, BoundPipeline bound, Lsn expectedLsn)
     {
+        using var input = new MemoryStream(payload, writable: false);
+        using var reader = new BinaryReader(input, Utf8);
+        var (position, count) = ReadHeader(reader, expectedLsn, MaxChanges);
+        var changes = new Change[count];
+        for (var index = 0; index < count; index++) changes[index] = ReadChange(reader, bound, null);
+        if (input.Position != input.Length) throw Invalid();
+        return new CdcTransaction(position, changes);
+    }
+
+    internal static (Position Position, int Count) ReadHeader(BinaryReader reader, Lsn expectedLsn, int maximum)
+    {
         try
         {
-            using var input = new MemoryStream(payload, writable: false);
-            using var reader = new BinaryReader(input, Utf8);
             if (reader.ReadUInt32() != Version || expectedLsn.IsZero || new Lsn(reader.ReadBytes(10)) != expectedLsn)
-            {
                 throw Invalid();
-            }
-
             var time = reader.ReadInt64();
             // SQL Server tran_end_time is a wall clock. Reject local DateTime encodings.
             DateTime? sourceTime = time == -1 ? null : time >= 0 ? DateTime.FromBinary(time) : throw Invalid();
             var count = reader.ReadInt32();
-            if (count is < 0 or > MaxChanges || count > (input.Length - input.Position) / 10)
-            {
+            var input = reader.BaseStream;
+            if (count < 0 || count > maximum || count > (input.Length - input.Position) / 10)
                 throw Invalid();
-            }
+            return (new Position(expectedLsn, sourceTime), count);
+        }
+        catch (Exception error) when (error is IOException or ArgumentException or FormatException or OverflowException)
+        {
+            throw Invalid();
+        }
+    }
 
-            var changes = new Change[count];
-            for (var index = 0; index < count; index++)
-            {
-                var table = reader.ReadInt32();
-                var operation = (ChangeOperation)reader.ReadByte();
-                if ((uint)table >= (uint)bound.Tables.Length || !IsOperation(operation))
-                {
-                    throw Invalid();
-                }
-
-                var columns = bound.Tables[table].Columns;
-                var values = ReadValues(reader, payload, columns, before: false);
-                var before = operation == ChangeOperation.AfterUpdate
-                    ? ReadValues(reader, payload, columns, before: true) : null;
-                changes[index] = new Change(table, operation, values, before);
-            }
-
-            if (input.Position != input.Length)
-            {
+    internal static Change ReadChange(BinaryReader reader, BoundPipeline? bound, CodecColumn[][]? projection)
+    {
+        try
+        {
+            var table = reader.ReadInt32();
+            var operation = (ChangeOperation)reader.ReadByte();
+            if ((uint)table >= (uint)(bound?.Tables.Length ?? projection!.Length) || !IsOperation(operation))
                 throw Invalid();
-            }
 
-            return new CdcTransaction(new Position(expectedLsn, sourceTime), changes);
+            var columns = bound?.Tables[table].Columns ?? projection![table];
+            var values = ReadValues(reader, columns, before: false);
+            var before = operation == ChangeOperation.AfterUpdate
+                ? ReadValues(reader, columns, before: true) : null;
+            return new Change(table, operation, values, before);
         }
         catch (Exception error) when (error is IOException or ArgumentException or FormatException or OverflowException)
         {
@@ -148,7 +154,7 @@ internal static class TransactionCodec
         }
     }
 
-    private static object?[] ReadValues(BinaryReader reader, byte[] payload, BoundColumn[] columns, bool before)
+    private static object?[] ReadValues(BinaryReader reader, CodecColumn[] columns, bool before)
     {
         if (columns.Length is < 1 or > 512 || reader.ReadInt32() != columns.Length)
         {
@@ -175,14 +181,14 @@ internal static class TransactionCodec
                 (Tag.Single, NpgsqlDbType.Real) => reader.ReadSingle(),
                 (Tag.Double, NpgsqlDbType.Double) => reader.ReadDouble(),
                 (Tag.Decimal, NpgsqlDbType.Numeric) => reader.ReadDecimal(),
-                (Tag.Guid, NpgsqlDbType.Uuid) => new Guid(ReadBytes(reader, payload, 16)),
+                (Tag.Guid, NpgsqlDbType.Uuid) => new Guid(ReadBytes(reader, 16)),
                 (Tag.Date, NpgsqlDbType.Date) => DateOnly.FromDayNumber(reader.ReadInt32()),
                 (Tag.Time, NpgsqlDbType.Time) => new TimeOnly(reader.ReadInt64()),
                 (Tag.Timestamp, NpgsqlDbType.Timestamp) => new DateTime(reader.ReadInt64(), DateTimeKind.Unspecified),
                 (Tag.UtcTimestamp, NpgsqlDbType.TimestampTz) => new DateTime(reader.ReadInt64(), DateTimeKind.Utc),
                 (Tag.String, NpgsqlDbType.Text or NpgsqlDbType.Varchar) =>
-                    Utf8.GetString(ReadBytes(reader, payload, reader.Read7BitEncodedInt())),
-                (Tag.Binary, NpgsqlDbType.Bytea) => ReadBytes(reader, payload, reader.ReadInt32()).ToArray(),
+                    Utf8.GetString(ReadBytes(reader, reader.Read7BitEncodedInt())),
+                (Tag.Binary, NpgsqlDbType.Bytea) => ReadBytes(reader, reader.ReadInt32()),
                 _ => throw Invalid()
             };
 
@@ -195,17 +201,13 @@ internal static class TransactionCodec
         return values;
     }
 
-    private static ReadOnlySpan<byte> ReadBytes(BinaryReader reader, byte[] payload, int length)
+    private static byte[] ReadBytes(BinaryReader reader, int length)
     {
         var stream = reader.BaseStream;
-        var start = (int)stream.Position;
-        if (length < 0 || length > payload.Length - start)
-        {
-            throw Invalid();
-        }
-
-        stream.Position += length;
-        return payload.AsSpan(start, length);
+        if (length < 0 || length > stream.Length - stream.Position) throw Invalid();
+        var bytes = reader.ReadBytes(length);
+        if (bytes.Length != length) throw Invalid();
+        return bytes;
     }
 
     private static ReplicationException Invalid() =>

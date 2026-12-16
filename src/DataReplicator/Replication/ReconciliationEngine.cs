@@ -106,7 +106,7 @@ public sealed partial class ReplicationEngine
         var through = lower;
         while (through.Lsn < checkpoint.Lsn)
         {
-            var window = await source.ReadWindowAsync(selected, through, checkpoint.Lsn, token);
+            using var window = await source.ReadWindowAsync(selected, through, checkpoint.Lsn, token);
             if (window.Head.Lsn < checkpoint.Lsn || window.Through.Lsn <= through.Lsn || window.Through.Lsn > checkpoint.Lsn)
                 throw new ReplicationException("CDC no longer covers the comparison window. The cursor was preserved.");
             foreach (var changes in window.Transactions)

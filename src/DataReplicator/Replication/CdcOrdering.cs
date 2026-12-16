@@ -42,6 +42,6 @@ internal static class CdcOrdering
         return new CdcTransaction(position, changes);
     }
 
-    private static CaptureOrderException InvalidOrder(Position position) => new(
+    internal static CaptureOrderException InvalidOrder(Position position) => new(
         $"CDC images at {position.Lsn} have missing or ambiguous command ordering. The checkpoint was preserved.");
 }

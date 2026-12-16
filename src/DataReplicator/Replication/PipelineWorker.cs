@@ -305,7 +305,17 @@ internal sealed class PipelineRun(PipelineDefinition definition, TimeProvider? c
 
     public void SetApplied(Position position, IReadOnlyList<Change> changes)
     {
-        var applied = changes.GroupBy(change => change.TableIndex).ToDictionary(group => group.Key, group => group.Count());
+        var applied = new Dictionary<int, int>();
+        if (changes is StagedChanges staged)
+        {
+            for (var i = 0; i < staged.TableCounts.Length; i++)
+                if (staged.TableCounts[i] > 0) applied[i] = staged.TableCounts[i];
+        }
+        else
+        {
+            foreach (var change in changes)
+                applied[change.TableIndex] = applied.GetValueOrDefault(change.TableIndex) + 1;
+        }
         Update(current => ObserveApply(current with
         {
             Checkpoint = position.Lsn.ToString(),

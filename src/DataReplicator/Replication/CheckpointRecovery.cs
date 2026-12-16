@@ -95,8 +95,7 @@ public sealed partial class ReplicationEngine
                 {
                     // Verify the first payload using the real replay decoder. All subsequent
                     // checksums and shapes are enforced transaction by transaction on delivery.
-                    var next = await store!.NextAsync(bound, checkpoint.Lsn, stream.Captured.Lsn, token);
-                    (next as object as IDisposable)?.Dispose();
+                    using var next = await store!.NextAsync(bound, checkpoint.Lsn, stream.Captured.Lsn, token);
                 }
             }
             var review = RecoveryReview.Assess(pipeline, state, stream, source, subscribers, proven);
