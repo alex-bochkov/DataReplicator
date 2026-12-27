@@ -143,6 +143,43 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
         await command.ExecuteNonQueryAsync(token);
     }
 
+    public async Task EnsureTableAsync(TableMapping mapping, SourceColumn[] sources, int[] keyIndexes,
+        NpgsqlTransaction transaction, CancellationToken token)
+    {
+        // CREATE TABLE IF NOT EXISTS still requires CREATE on the schema.
+        // Leave pre-provisioned relations to the normal compatibility checks.
+        await using var probe = Command("""
+            SELECT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = @schema AND c.relname = @table
+            )
+            """, transaction);
+        probe.Parameters.AddWithValue("schema", mapping.TargetSchema);
+        probe.Parameters.AddWithValue("table", mapping.TargetTable);
+        if (await probe.ExecuteScalarAsync(token) is true) return;
+
+        var name = Identifiers.Pg(mapping.TargetSchema, mapping.TargetTable);
+        var columns = sources.Select((source, i) =>
+            $"{Identifiers.Pg(mapping.Columns[i].Target)} {ColumnTypes.TargetTypeSql(source)}{(source.Nullable ? "" : " NOT NULL")}");
+        var keys = keyIndexes.Select(i => Identifiers.Pg(mapping.Columns[i].Target));
+        await using var create = Command($"""
+            CREATE TABLE {name} ({string.Join(", ", columns)}, PRIMARY KEY ({string.Join(", ", keys)}))
+            """, transaction);
+        try
+        {
+            await create.ExecuteNonQueryAsync(token);
+        }
+        catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.InvalidSchemaName)
+        {
+            throw new ReplicationException($"Create the PostgreSQL schema {mapping.TargetSchema} before mapping {mapping.TargetName}.");
+        }
+        catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.InsufficientPrivilege)
+        {
+            throw new ReplicationException($"Cannot create {mapping.TargetName}. Grant the destination role USAGE and CREATE on schema {mapping.TargetSchema} or provide a compatible table.");
+        }
+    }
+
     private const string InspectTable = """
             SELECT relation.oid, CASE
                     WHEN relation.relpersistence = 'p' AND NOT relation.relispartition
@@ -192,7 +229,8 @@ internal sealed class PostgresTarget(NpgsqlConnection connection, Guid pipelineI
     {
         if (!await reader.ReadAsync(token))
         {
-            throw new ReplicationException($"Create the PostgreSQL destination table {mapping.TargetName} before setup.");
+            throw new ReinitializationRequiredException(
+                $"Destination {mapping.TargetName} is missing or has no columns. Check the mapping and start a new snapshot to rebuild a missing table.");
         }
 
         var shape = new TargetTable(reader.GetFieldValue<uint>(0), reader.GetString(1), reader.GetBoolean(2),

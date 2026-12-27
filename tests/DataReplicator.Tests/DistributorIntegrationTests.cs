@@ -85,14 +85,13 @@ public sealed partial class ReplicationIntegrationTests
             """, token);
         await PrepareReadOnlyFixtureAsync(source, login, readerConnection, token);
         await using var workload = new BackgroundWorkload(sql, token);
-        foreach (var target in new[] { a, b })
-        {
-            await target.OpenAsync(token);
-            await ExecuteAsync(target, """
-                CREATE TABLE parent (id integer PRIMARY KEY, label text);
-                CREATE TABLE child (id integer PRIMARY KEY, parent_id integer NOT NULL REFERENCES parent(id));
-                """, token);
-        }
+        await a.OpenAsync(token);
+        await b.OpenAsync(token);
+        // A has DBA-managed tables. B must bootstrap both tables from the shared projection.
+        await ExecuteAsync(a, """
+            CREATE TABLE parent (id integer PRIMARY KEY, label text);
+            CREATE TABLE child (id integer PRIMARY KEY, parent_id integer NOT NULL REFERENCES parent(id));
+            """, token);
 
         // A publisher has no target connection strings. A subscriber has no SQL Server connection string.
         IOptions<ReplicationOptions> Settings(bool publish, bool subscribe) => Options.Create(new ReplicationOptions
@@ -116,9 +115,17 @@ public sealed partial class ReplicationIntegrationTests
             {
                 var run = new PipelineRun(pipeline);
                 await initial.CheckDefinitionAsync(pipeline, token);
+                if (pipeline == q)
+                    Assert.Equal(true, await ScalarAsync(b, """
+                        SELECT to_regclass('public.parent') IS NULL AND to_regclass('public.child') IS NULL
+                        """, token));
                 await initial.RunAsync(pipeline, run, PipelineAction.Initialize, token);
                 Assert.True(run.View.Phase == PipelinePhase.Streaming, run.View.ActionError ?? run.View.Error);
             }
+            Assert.Equal("initial", await ScalarAsync(b, "SELECT label FROM parent WHERE id = 1", token));
+            var child = await new PostgresTarget(b, q.Id).InspectAsync(q.Tables[1], null, token);
+            Assert.Equal("id", Assert.Single(child.Key));
+            Assert.True(Assert.Single(child.Columns, c => c.Name == "parent_id").NotNull);
             await initial.RunAsync(q, new PipelineRun(q), PipelineAction.Pause, token);
         }
         const string schema = "data_replicator_distributor";

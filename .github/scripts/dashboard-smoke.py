@@ -70,7 +70,6 @@ class PipelineProbe:
     def provision(self):
         self.query(f"CREATE DATABASE {self.target}")
         try:
-            self.query("CREATE TABLE public.items (id integer PRIMARY KEY, label text)", self.target)
             self.sql(f"CREATE DATABASE [{self.name}]", master=True)
             try:
                 self.sql(f"ALTER DATABASE [{self.name}] SET ALLOW_SNAPSHOT_ISOLATION ON", master=True)
@@ -138,6 +137,8 @@ class PipelineProbe:
         check(self.recovery_url in page, "Missing checkpoint recovery link")
         check("Worker activity" in page and ("Scan age" in page or "Waiting for the first read-only CDC check" in page),
               "Missing pipeline worker and native CDC diagnostics")
+        check(self.query("SELECT to_regclass('public.items') IS NULL", self.target) == "t",
+              "Saving the pipeline left a target table before snapshot confirmation")
         result = node.post(link.group(1), {"action": "Initialize", "confirmed": "true"}, page)
         check("Action queued" in result, "Snapshot request was rejected")
         # Only the disposable fixture writer generates ordinary activity in a
@@ -146,7 +147,8 @@ class PipelineProbe:
 
         def published():
             nonlocal last_write
-            if self.query("SELECT id, label FROM public.items ORDER BY id", self.target) == "1|snapshot":
+            if (self.query("SELECT to_regclass('public.items') IS NOT NULL", self.target) == "t"
+                    and self.query("SELECT id, label FROM public.items ORDER BY id", self.target) == "1|snapshot"):
                 return True
             if time.monotonic() - last_write >= 2:
                 self.sql("SET NOCOUNT ON; INSERT INTO dbo.Workload DEFAULT VALUES;")

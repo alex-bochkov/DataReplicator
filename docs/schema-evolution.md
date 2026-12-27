@@ -1,6 +1,8 @@
 # Schema changes during replication
 
-DataReplicator copies a defined set of columns from an existing SQL Server CDC capture. It reads the source. It does not create or change captures, execute source DDL on PostgreSQL, or automatically change destination tables.
+DataReplicator copies a defined set of columns from an existing SQL Server CDC capture. It reads the source without creating or changing captures or executing source DDL on PostgreSQL.
+
+A confirmed snapshot creates any missing mapped tables in existing PostgreSQL schemas. Saving a pipeline tests creation and rolls it back. The snapshot uses the selected destination names, mapped column types, nullability and ordered primary key. Existing definitions must pass compatibility checks. A failed snapshot rolls back table creation along with the target rows and checkpoint. If a table is lost during replication, review the cause and the mapping before starting a new snapshot. Normal replay never creates a replacement table from a partial change history.
 
 ## What happens today
 
@@ -24,7 +26,7 @@ For a replacement stream, use new pipeline IDs and unowned destination tables. V
 
 ## Next step for automated migrations
 
-Introduce versioned column mappings with effective LSNs, subscriber-specific PostgreSQL migration previews and an approval log. Apply only reviewed, compatible changes at a transaction boundary, persisting the schema version and destination checkpoint atomically. Require a verified backfill for new columns. Keep key changes, narrowing conversions, renames and destructive operations under manual control. This release provides detection and review only.
+Introduce versioned column mappings with effective LSNs, subscriber-specific PostgreSQL migration previews and an approval log. Apply only reviewed, compatible changes at a transaction boundary, persisting the schema version and destination checkpoint atomically. Require a verified backfill for new columns. Keep key changes, narrowing conversions, renames and destructive operations under manual control. Changes to existing table definitions still require a manual migration.
 
 ## SQL Server references
 

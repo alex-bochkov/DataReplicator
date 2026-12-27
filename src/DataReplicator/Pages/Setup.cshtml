@@ -95,7 +95,7 @@ else
             }
             else
             {
-                <p class="muted">Select CDC captures to replicate. Create destination tables first and include every primary key column.</p>
+                <p class="muted">Select CDC captures to replicate and include every primary key column.</p>
             }
             @for (var index = 0; index < Model.Tables.Count; index++)
             {
@@ -133,7 +133,8 @@ else
             }
             <p id="mapping-format" class="muted small">Enter one <code>source_column=destination_column</code> mapping per line.</p>
             <h2>3. Review and save</h2>
-            <p>Saving checks the mappings. Replication starts only after you confirm a snapshot on the pipeline page.</p>
+            <p>Saving checks the mappings and tests creation of missing tables in a transaction that rolls back. Choose an existing PostgreSQL schema and grant the destination role CREATE there if any tables are missing.</p>
+            <p>Confirm <strong>Start snapshot</strong> on the pipeline page to create missing tables with their mapped columns and primary keys and load the data.</p>
             <button type="submit" class="primary">Save pipeline</button>
         </form>
     }
