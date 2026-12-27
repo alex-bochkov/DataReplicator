@@ -30,6 +30,15 @@ internal static class ColumnTypes
 
     public static CodecColumn Codec(SourceColumn source) => new(source, Projection(source, "text").Type);
 
+    public static string TargetTypeSql(SourceColumn source)
+    {
+        var type = Projection(source, "text");
+        var name = Identifiers.Pg("pg_catalog", type.Name);
+        return type.Type == NpgsqlDbType.Numeric
+            ? FormattableString.Invariant($"{name}({source.Precision},{source.Scale})")
+            : name;
+    }
+
     private static (string Name, NpgsqlDbType Type) Projection(SourceColumn source, string textType) =>
         source.Type switch
         {

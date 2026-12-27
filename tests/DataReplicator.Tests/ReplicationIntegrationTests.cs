@@ -184,6 +184,29 @@ public sealed partial class ReplicationIntegrationTests
                 Assert.True(restarted.View.Phase == PipelinePhase.Streaming, restarted.View.ActionError);
                 Assert.Equal(2L, await ScalarAsync(destination, "SELECT count(*) FROM parent WHERE id IN (5,6)", token));
                 Assert.Equal("whole transaction", await ScalarAsync(destination, "SELECT label FROM parent WHERE id = 4", token));
+
+                // A lost table cannot be reconstructed by replaying only changes after the checkpoint.
+                var beforeDrop = await target.ReadStateAsync(null, false, token);
+                await ExecuteAsync(destination, "DROP TABLE child", token);
+                await engine.RunAsync(definition, restarted, null, token);
+                Assert.Equal(PipelinePhase.ReinitializationRequired, restarted.View.Phase);
+                Assert.Equal(beforeDrop.Checkpoint, (await target.ReadStateAsync(null, false, token)).Checkpoint);
+                const string missingChild = "SELECT to_regclass('public.child') IS NULL";
+                Assert.Equal(true, await ScalarAsync(destination, missingChild, token));
+
+                // A late failure while publishing an existing table must also undo the new table.
+                await ExecuteAsync(destination, "ALTER TABLE parent ADD CONSTRAINT reject_snapshot CHECK (id <> 1) NOT VALID", token);
+                await engine.RunAsync(definition, restarted, PipelineAction.Initialize, token);
+                Assert.Contains("23514", restarted.View.ActionError);
+                Assert.Equal(true, await ScalarAsync(destination, missingChild, token));
+                Assert.Equal(beforeDrop.Checkpoint, (await target.ReadStateAsync(null, false, token)).Checkpoint);
+                Assert.Equal("after snapshot", await ScalarAsync(destination, "SELECT label FROM parent WHERE id = 1", token));
+                await ExecuteAsync(destination, "ALTER TABLE parent DROP CONSTRAINT reject_snapshot", token);
+
+                await engine.RunAsync(definition, restarted, PipelineAction.Initialize, token);
+                Assert.True(restarted.View.Phase == PipelinePhase.Streaming, restarted.View.ActionError);
+                Assert.Equal(3L, await ScalarAsync(destination, "SELECT count(*) FROM child", token));
+                Assert.Equal(9.1234m, await ScalarAsync(destination, "SELECT total FROM child WHERE id = 3", token));
                 await AssertNoSourceMarkersAsync(source, token);
             }
             finally

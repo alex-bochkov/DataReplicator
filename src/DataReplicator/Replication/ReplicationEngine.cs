@@ -29,7 +29,14 @@ public sealed partial class ReplicationEngine(
             await using var db = await connections.Distributor(name).OpenConnectionAsync(token);
             await CheckSeparateAsync(db, connection, token);
         }
-        await BindAsync(pipeline, source, new PostgresTarget(connection, pipeline.Id), null, token);
+
+        // Exercise the real DDL, permissions and binding checks without leaving
+        // empty tables behind if setup is abandoned or the catalog rejects it.
+        var schema = await source.InspectAsync(token);
+        var target = new PostgresTarget(connection, pipeline.Id);
+        await using var transaction = await target.BeginWriteAsync(token);
+        await BindSchemaAsync(pipeline, schema, target, transaction, token, createMissing: true);
+        await transaction.RollbackAsync(token);
     }
 
     // A disabled database or a server changing roles may come back quickly.
@@ -183,8 +190,8 @@ public sealed partial class ReplicationEngine(
     {
         run.StartLoad();
         var schema = await source.InspectAsync(token);
-        var bound = await BindSchemaAsync(definition, schema, target, null, token);
         await using var transaction = await target.BeginWriteAsync(token);
+        var bound = await BindSchemaAsync(definition, schema, target, transaction, token, createMissing: true);
         long[] counts;
         SnapshotBoundary boundary;
         await using (var fence = await source.StartFenceAsync(bound, token))
@@ -375,7 +382,7 @@ public sealed partial class ReplicationEngine(
     }
 
     internal static async Task<BoundPipeline> BindSchemaAsync(PipelineDefinition pipeline, SourceSchema sourceSchema,
-        PostgresTarget target, NpgsqlTransaction? transaction, CancellationToken token)
+        PostgresTarget target, NpgsqlTransaction? transaction, CancellationToken token, bool createMissing = false)
     {
         CheckSource(sourceSchema);
         var tables = new BoundTable[pipeline.Tables.Length];
@@ -389,25 +396,37 @@ public sealed partial class ReplicationEngine(
                 throw new ReplicationException($"{captured.DisplayName} needs CDC command IDs and a captured primary key.");
             }
 
+            var sources = mapping.Columns.Select(column =>
+                captured.Columns.SingleOrDefault(candidate => candidate.Name == column.Source)
+                ?? throw new ReplicationException($"CDC does not expose column {column.Source} on {captured.DisplayName}.")
+            ).ToArray();
+            var keyIndexes = Enumerable.Range(0, sources.Length).Where(i => sources[i].KeyOrder > 0)
+                .OrderBy(i => sources[i].KeyOrder).ToArray();
+            if (keyIndexes.Length != captured.KeyColumns)
+                throw new ReplicationException($"Map the complete source primary key to the primary key on {mapping.TargetName}.");
+
+            // Only setup and a full snapshot may create tables. Replaying from
+            // a checkpoint into an empty replacement would lose unchanged rows.
+            if (createMissing)
+            {
+                await target.EnsureTableAsync(mapping, sources, keyIndexes,
+                    transaction ?? throw new InvalidOperationException("Table creation requires a snapshot transaction."), token);
+            }
             var destination = await target.InspectAsync(mapping, transaction, token);
             if (destination.Kind != "r" || destination.HasTriggers || destination.HasRules || destination.RowSecurity)
             {
                 throw new ReplicationException($"{mapping.TargetName} must be an ordinary PostgreSQL table without active user triggers, rewrite rules, or row security.");
             }
 
-            var columns = mapping.Columns.Select(column =>
+            var columns = mapping.Columns.Select((column, ordinal) =>
             {
-                var from = captured.Columns.SingleOrDefault(candidate => candidate.Name == column.Source)
-                    ?? throw new ReplicationException($"CDC does not expose column {column.Source} on {captured.DisplayName}.");
+                var from = sources[ordinal];
                 var to = destination.Columns.SingleOrDefault(candidate => candidate.Name == column.Target)
                     ?? throw new ReplicationException($"Column {column.Target} is missing on {mapping.TargetName}.");
                 return new BoundColumn(from, to, ColumnTypes.Bind(from, to));
             }).ToArray();
 
-            var keyIndexes = columns.Select((column, ordinal) => (column, ordinal))
-                .Where(pair => pair.column.Source.KeyOrder > 0)
-                .OrderBy(pair => pair.column.Source.KeyOrder).Select(pair => pair.ordinal).ToArray();
-            if (keyIndexes.Length != captured.KeyColumns || !destination.Key.ToHashSet(StringComparer.Ordinal)
+            if (!destination.Key.ToHashSet(StringComparer.Ordinal)
                 .SetEquals(keyIndexes.Select(ordinal => columns[ordinal].Target.Name)))
             {
                 throw new ReplicationException($"Map the complete source primary key to the primary key on {mapping.TargetName}.");
